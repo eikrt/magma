@@ -277,6 +277,7 @@ fn run(args: RunArgs) -> Result<()> {
             ..SamplerParams::default()
         },
         stop: args.stop,
+        ..GenerateParams::default()
     };
 
     let mut stdout = std::io::stdout();

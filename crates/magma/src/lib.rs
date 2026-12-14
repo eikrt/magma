@@ -3,12 +3,14 @@
 pub mod backend;
 pub mod error;
 pub mod gguf;
+pub mod grammar;
 pub mod model;
 pub mod quant;
 pub mod sampler;
 pub mod session;
 pub mod template;
 pub mod tokenizer;
+pub mod tools;
 
 pub use error::{Error, Result};
 pub use model::Model;

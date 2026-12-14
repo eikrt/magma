@@ -13,10 +13,12 @@ use magma_server::{AppState, router};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-const N_VOCAB: usize = 30;
+const N_VOCAB: usize = 35;
 const N_CTX: usize = 64;
+/// The text of token 32.
+const CALL_JSON: &str = r#"{"name":"f","arguments":{"a":1}}"#;
 
-/// Always predicts `(last token + 1) % N_VOCAB`.
+/// Always predicts the token after the last one (and `a` after `<|system|>`).
 struct Counting {
     n_past: usize,
 }
@@ -28,7 +30,8 @@ impl Backend for Counting {
         }
         self.n_past += tokens.len();
         let mut logits = vec![0.0; N_VOCAB];
-        logits[(*tokens.last().unwrap() as usize + 1) % N_VOCAB] = 1.0;
+        let last = *tokens.last().unwrap() as usize;
+        logits[if last == 29 { 0 } else { (last + 1) % N_VOCAB }] = 1.0;
         Ok(logits)
     }
     fn n_past(&self) -> usize {
@@ -50,11 +53,21 @@ impl Backend for Counting {
 
 /// 0..=25: a..z, 26 `<|end|>` (end of turn), 27 `<|user|>`, 28 `<|assistant|>`, 29 `<|system|>`.
 /// With the counting backend an assistant turn therefore reads "abc...z" and then ends.
+///
+/// When tools are offered the template ends the prompt with 30 `<|tooluse|>` instead, which
+/// the backend continues with 31 `<tool_call>`, 32 (a JSON call of tool `f`),
+/// 33 `</tool_call>`, 34 `<|im_end|>` (end of turn).
 fn app(with_template: bool) -> axum::Router {
+    app_with(with_template.then_some(""))
+}
+
+/// `template_extra` is appended to the chat template; `None` means no template at all.
+fn app_with(template_extra: Option<&str>) -> axum::Router {
     let mut texts: Vec<String> = ('a'..='z').map(String::from).collect();
     texts.extend(["<|end|>", "<|user|>", "<|assistant|>", "<|system|>"].map(String::from));
+    texts.extend(["<|tooluse|>", "<tool_call>", CALL_JSON, "</tool_call>", "<|im_end|>"].map(String::from));
     let mut types = vec![1; 26];
-    types.extend([3, 3, 3, 3]);
+    types.extend([3, 3, 3, 3, 3, 3, 1, 3, 3]);
     let tokenizer = Arc::new(
         Tokenizer::from_parts(Vocab {
             texts,
@@ -65,9 +78,10 @@ fn app(with_template: bool) -> axum::Router {
         })
         .unwrap(),
     );
-    let template = with_template.then(|| {
+    let template = template_extra.map(|extra| {
+        let source = format!("{}{extra}", "{% for m in messages %}<|{{ m.role }}|>{{ m.content }}<|end|>{% endfor %}{% if add_generation_prompt %}{% if tools %}<|tooluse|>{% else %}<|assistant|>{% endif %}{% endif %}");
         ChatTemplate::new(
-            "{% for m in messages %}<|{{ m.role }}|>{{ m.content }}<|end|>{% endfor %}{% if add_generation_prompt %}<|assistant|>{% endif %}",
+            &source,
             "",
             "<|end|>",
         )
@@ -266,4 +280,123 @@ async fn chat_without_a_template_is_refused() {
     let (status, body) = post_json(&app, "/v1/chat/completions", json!({ "messages": [user("x")] })).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(body["error"]["message"].as_str().unwrap().contains("chat template"));
+}
+
+fn tool(name: &str) -> Value {
+    json!({ "type": "function", "function": { "name": name, "parameters": { "type": "object" } } })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tool_calls_are_returned_structured() {
+    let app = app(true);
+    let request = json!({ "messages": [user("hi")], "temperature": 0, "tools": [tool("f")] });
+    let (status, body) = post_json(&app, "/v1/chat/completions", request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let choice = &body["choices"][0];
+    assert_eq!(choice["finish_reason"], "tool_calls");
+    assert!(choice["message"]["content"].is_null(), "{body}");
+    let calls = choice["message"]["tool_calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["type"], "function");
+    assert_eq!(calls[0]["function"], json!({ "name": "f", "arguments": "{\"a\":1}" }));
+    assert!(calls[0]["id"].as_str().unwrap().starts_with("call_"));
+    assert_eq!(body["usage"]["completion_tokens"], 3);
+
+    // Streamed: no text, one chunk with the call, then the finish reason.
+    let mut streamed = request.clone();
+    streamed["stream"] = json!(true);
+    let (_, text) = send(&app, "POST", "/v1/chat/completions", Some(streamed)).await;
+    let (events, done) = sse_events(&text);
+    assert!(done);
+    assert!(events.iter().all(|e| e["choices"][0]["delta"]["content"].as_str().unwrap_or("").is_empty()), "{text}");
+    let with_calls: Vec<&Value> = events.iter().filter(|e| e["choices"][0]["delta"].get("tool_calls").is_some()).collect();
+    assert_eq!(with_calls.len(), 1);
+    let call = &with_calls[0]["choices"][0]["delta"]["tool_calls"][0];
+    assert_eq!((call["index"].as_u64(), call["function"]["name"].as_str()), (Some(0), Some("f")));
+    assert_eq!(call["function"]["arguments"], "{\"a\":1}");
+    assert_eq!(events.last().unwrap()["choices"][0]["finish_reason"], "tool_calls");
+
+    // The follow-up turn with the tool's result is accepted.
+    let follow_up = json!({ "temperature": 0, "max_tokens": 2, "messages": [
+        user("hi"),
+        { "role": "assistant", "content": null, "tool_calls": [calls[0].clone()] },
+        { "role": "tool", "tool_call_id": calls[0]["id"], "content": "ok" },
+    ]});
+    let (status, body) = post_json(&app, "/v1/chat/completions", follow_up).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["choices"][0]["finish_reason"], "length");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_of_an_unknown_tool_stays_text() {
+    let app = app(true);
+    // The model calls `f`, but only `g` is on offer.
+    let request = json!({ "messages": [user("hi")], "temperature": 0, "tools": [tool("g")] });
+    let (status, body) = post_json(&app, "/v1/chat/completions", request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let choice = &body["choices"][0];
+    assert_eq!(choice["finish_reason"], "stop");
+    assert_eq!(choice["message"]["content"], format!("<tool_call>{CALL_JSON}</tool_call>"));
+    assert!(choice["message"].get("tool_calls").is_none());
+
+    // tool_choice "none" turns tools off; forcing a call is refused; so are tools on the
+    // plain completion endpoint.
+    let off = json!({ "messages": [user("hi")], "temperature": 0, "max_tokens": 3, "tools": [tool("f")], "tool_choice": "none" });
+    let (_, body) = post_json(&app, "/v1/chat/completions", off).await;
+    assert_eq!(body["choices"][0]["message"]["content"], "ab");
+    // Forcing a call needs a call notation this server knows; the test template has none.
+    let forced = json!({ "messages": [user("hi")], "tools": [tool("f")], "tool_choice": "required" });
+    let (status, body) = post_json(&app, "/v1/chat/completions", forced).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"]["message"].as_str().unwrap().contains("notation"), "{body}");
+    let plain = json!({ "prompt": "a", "tools": [tool("f")] });
+    assert_eq!(post_json(&app, "/v1/completions", plain).await.0, StatusCode::BAD_REQUEST);
+}
+
+/// A template that teaches the Hermes notation lets the server constrain and force calls.
+const HERMES_NOTE: &str = "{# calls are written as <tool_call>{...}</tool_call> #}";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forced_tool_calls_and_json_replies() {
+    let app = app_with(Some(HERMES_NOTE));
+    for choice in [json!("required"), json!({ "type": "function", "function": { "name": "f" } })] {
+        let request = json!({ "messages": [user("hi")], "temperature": 0, "tools": [tool("g"), tool("f")], "tool_choice": choice });
+        let (status, body) = post_json(&app, "/v1/chat/completions", request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let choice = &body["choices"][0];
+        assert_eq!(choice["finish_reason"], "tool_calls", "{body}");
+        assert_eq!(choice["message"]["tool_calls"][0]["function"], json!({ "name": "f", "arguments": "{\"a\":1}" }));
+        // The call opener is part of the prompt; the reply is the JSON token alone, and
+        // generation stops by itself when the call is complete.
+        assert_eq!(body["usage"]["completion_tokens"], 1);
+    }
+
+    // response_format: the reply is constrained to JSON. The model would rather write
+    // letters; the only JSON in its vocabulary is token 32.
+    let request = json!({ "messages": [user("hi")], "temperature": 0, "response_format": { "type": "json_object" } });
+    let (status, body) = post_json(&app, "/v1/chat/completions", request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["choices"][0]["message"]["content"], CALL_JSON);
+    assert_eq!(body["choices"][0]["finish_reason"], "stop");
+
+    let schema = json!({ "type": "object", "properties": { "name": { "const": "f" }, "arguments": { "type": "object" } }, "required": ["name"] });
+    let request = json!({ "prompt": "ab", "temperature": 0,
+        "response_format": { "type": "json_schema", "json_schema": { "name": "x", "schema": schema } } });
+    let (_, body) = post_json(&app, "/v1/completions", request).await;
+    assert_eq!(body["choices"][0]["text"], CALL_JSON, "{body}");
+
+    // A schema nothing in the vocabulary can satisfy ends the reply at once instead of
+    // producing something else.
+    let request = json!({ "prompt": "ab", "temperature": 0,
+        "response_format": { "type": "json_schema", "json_schema": { "name": "x", "schema": { "type": "array" } } } });
+    let (status, body) = post_json(&app, "/v1/completions", request).await;
+    assert_eq!((status, body["choices"][0]["text"].as_str()), (StatusCode::OK, Some("")), "{body}");
+
+    for bad in [
+        json!({ "messages": [user("hi")], "tools": [tool("f")], "response_format": { "type": "json_object" } }),
+        json!({ "messages": [user("hi")], "response_format": { "type": "yaml" } }),
+        json!({ "messages": [user("hi")], "tools": [tool("f")], "tool_choice": { "type": "function", "function": { "name": "nope" } } }),
+    ] {
+        assert_eq!(post_json(&app, "/v1/chat/completions", bad.clone()).await.0, StatusCode::BAD_REQUEST, "{bad}");
+    }
 }

@@ -12,9 +12,10 @@ half.workspace = true
 rayon.workspace = true
 fancy-regex = "0.14"
 ash = "0.38"
-minijinja = { version = "2", features = ["loader"] }
+minijinja = { version = "2", features = ["loader", "preserve_order"] }
 minijinja-contrib = { version = "2", features = ["pycompat"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
 
 [dev-dependencies]
 half.workspace = true

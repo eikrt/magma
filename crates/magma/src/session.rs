@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use crate::backend::Backend;
 use crate::error::{Error, Result};
 use crate::sampler::{Sampler, SamplerParams};
+use crate::grammar::Constraint;
 use crate::tokenizer::{StreamDecoder, TokenId, Tokenizer};
 
 #[derive(Debug, Clone)]
@@ -14,6 +15,12 @@ pub struct GenerateParams {
     pub sampler: SamplerParams,
     /// Generation stops before any of these strings would be emitted.
     pub stop: Vec<String>,
+    /// Special tokens whose text is part of the output (e.g. tool-call markers); all other
+    /// special tokens are generated silently.
+    pub visible_special: Vec<TokenId>,
+    /// Restricts what may be generated (e.g. to JSON of some schema). When the constraint
+    /// is fulfilled and nothing may follow, generation stops as with an end token.
+    pub constraint: Option<Constraint>,
 }
 
 impl Default for GenerateParams {
@@ -22,6 +29,8 @@ impl Default for GenerateParams {
             max_tokens: 512,
             sampler: SamplerParams::default(),
             stop: Vec::new(),
+            visible_special: Vec::new(),
+            constraint: None,
         }
     }
 }
@@ -177,19 +186,56 @@ impl Session {
         let mut stops = StopMatcher::new(&params.stop);
         let mut text = String::new();
         let mut generated = Vec::new();
+        let mut constraint = params.constraint.clone();
+        // Special tokens other than end-of-turn carry no user-visible text.
+        let is_hidden = |token: TokenId| tokenizer.is_special(token) && !params.visible_special.contains(&token);
 
         let stop_reason = 'decode: loop {
             if generated.len() >= params.max_tokens {
                 break StopReason::MaxTokens;
             }
-            let token = sampler.sample(&logits, &self.tokens);
+            let mut token = sampler.sample(&logits, &self.tokens);
+            if let Some(c) = &constraint {
+                if c.is_complete() {
+                    break StopReason::EndToken;
+                }
+                let allowed = |token: TokenId| {
+                    if tokenizer.is_end(token) {
+                        c.can_end()
+                    } else if is_hidden(token) {
+                        c.allows_silent()
+                    } else {
+                        c.accepts(tokenizer.piece(token))
+                    }
+                };
+                // Usually the model's own choice is fine. Only when it is not, the whole
+                // vocabulary is filtered and the choice repeated among what is allowed.
+                if !allowed(token) {
+                    let first = c.first_bytes();
+                    let likely = |token: TokenId| tokenizer.piece(token).first().is_none_or(|&b| first[b as usize]);
+                    for (id, logit) in logits.iter_mut().enumerate() {
+                        let id = id as TokenId;
+                        if logit.is_finite() && !(likely(id) && allowed(id)) {
+                            *logit = f32::NEG_INFINITY;
+                        }
+                    }
+                    if !logits.iter().any(|l| l.is_finite()) {
+                        // Nothing in the vocabulary can continue the output.
+                        break StopReason::EndToken;
+                    }
+                    token = sampler.sample(&logits, &self.tokens);
+                }
+            }
             if tokenizer.is_end(token) {
                 break StopReason::EndToken;
             }
             generated.push(token);
 
-            // Special tokens other than end-of-turn carry no user-visible text.
-            let (emit, stopped) = if tokenizer.is_special(token) {
+            let hidden = is_hidden(token);
+            if let (Some(c), false) = (&mut constraint, hidden) {
+                c.advance(tokenizer.piece(token));
+            }
+            let (emit, stopped) = if hidden {
                 (String::new(), false)
             } else {
                 stops.push(&decoder.push(tokenizer.piece(token)))
@@ -347,6 +393,78 @@ mod tests {
         .unwrap()
     }
 
+    /// A backend with the same logits at every step: token `i` scores `-i`.
+    struct Fixed {
+        n_vocab: usize,
+        n_past: usize,
+    }
+
+    impl Backend for Fixed {
+        fn eval(&mut self, tokens: &[TokenId]) -> Result<Vec<f32>> {
+            self.n_past += tokens.len();
+            Ok((0..self.n_vocab).map(|i| -(i as f32)).collect())
+        }
+        fn n_past(&self) -> usize {
+            self.n_past
+        }
+        fn n_ctx(&self) -> usize {
+            1000
+        }
+        fn truncate(&mut self, n: usize) {
+            self.n_past = self.n_past.min(n);
+        }
+        fn max_batch(&self) -> usize {
+            8
+        }
+        fn name(&self) -> &'static str {
+            "fixed"
+        }
+    }
+
+    #[test]
+    fn constraint_steers_generation() {
+        use crate::grammar::{Constraint, Grammar, Trigger};
+        // In order of the model's (fixed) preference. Unconstrained it would write "x" forever.
+        let texts = ["x", "<|hidden|>", "{", "\"a\"", ":", "}", "1", "<|end|>", "<go>"];
+        let tokenizer = Tokenizer::from_parts(crate::tokenizer::Vocab {
+            texts: texts.map(String::from).to_vec(),
+            types: vec![1, 3, 1, 1, 1, 1, 1, 3, 1],
+            pre: "gpt-2".into(),
+            eos: Some(7),
+            ..Default::default()
+        })
+        .unwrap();
+        let session = || Session::new(Box::new(Fixed { n_vocab: 9, n_past: 0 }));
+        let schema = serde_json::json!({"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]});
+        let grammar = Grammar::from_schema(&schema);
+
+        // Whole output: the best allowed token at each step; stops when the object closes.
+        let mut params = greedy(50, &[]);
+        params.constraint = Some(Constraint::whole_output(grammar.clone()));
+        let out = session().generate(&tokenizer, &[0], &params, |_| true).unwrap();
+        assert_eq!(out.text, "{\"a\":1}");
+        assert_eq!(out.tokens, [2, 3, 4, 6, 5]);
+        assert_eq!(out.stop_reason, StopReason::EndToken);
+
+        // Triggered: free until the marker (prompt tokens do not count), constrained after it,
+        // free again afterwards.
+        params.constraint = Some(Constraint::new(grammar.clone(), Trigger::Text("<go>".into()), true));
+        params.max_tokens = 3;
+        let out = session().generate(&tokenizer, &[8], &params, |_| true).unwrap();
+        assert_eq!(out.text, "xxx");
+
+        // Without a constraint nothing changes.
+        params.constraint = None;
+        let out = session().generate(&tokenizer, &[0], &params, |_| true).unwrap();
+        assert_eq!((out.text.as_str(), out.stop_reason), ("xxx", StopReason::MaxTokens));
+
+        // The output may not end before the document does, and a document that cannot be
+        // continued within the budget is cut off.
+        params.constraint = Some(Constraint::whole_output(grammar));
+        let out = session().generate(&tokenizer, &[0], &params, |_| true).unwrap();
+        assert_eq!((out.text.as_str(), out.stop_reason), ("{\"a\":", StopReason::MaxTokens));
+    }
+
     fn counting(n_ctx: usize) -> Session {
         Session::new(Box::new(Counting {
             n_vocab: 27,
@@ -361,6 +479,7 @@ mod tests {
             max_tokens,
             sampler: SamplerParams::greedy(),
             stop: stop.iter().map(|s| s.to_string()).collect(),
+            ..GenerateParams::default()
         }
     }
 

@@ -33,6 +33,9 @@ struct Args {
     /// Model name reported by the API (defaults to the file name without extension).
     #[arg(long)]
     alias: Option<String>,
+    /// Print every rendered chat prompt to stderr (for debugging chat templates).
+    #[arg(long)]
+    log_prompts: bool,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -69,7 +72,9 @@ fn main() -> Result<()> {
             .map_or_else(|| model.config.name.clone(), |s| s.to_string_lossy().into_owned())
     });
     let engine = Engine::new(model.tokenizer.clone(), backend).context("starting the worker thread")?;
-    let state = Arc::new(AppState::new(engine, model.tokenizer.clone(), template, model_id.clone()));
+    let mut state = AppState::new(engine, model.tokenizer.clone(), template, model_id.clone());
+    state.log_prompts = args.log_prompts;
+    let state = Arc::new(state);
 
     let addr = SocketAddr::new(args.host, args.port);
     let runtime = tokio::runtime::Builder::new_multi_thread()

@@ -1,8 +1,12 @@
 //! OpenAI-compatible request and response types.
 
+use std::sync::Arc;
+
+use magma::grammar::Grammar;
 use magma::sampler::SamplerParams;
 use magma::session::{GenerateParams, StopReason};
 use magma::template::ChatMessage;
+use magma::tools::ToolCall;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -62,6 +66,17 @@ impl ApiError {
     }
 }
 
+/// Whether the model must call a tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolChoice {
+    /// The model decides between answering and calling.
+    Auto,
+    /// The reply must be a call of one of the tools.
+    Required,
+    /// The reply must be a call of this tool.
+    Function(String),
+}
+
 /// `stop` may be a single string or a list.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
@@ -117,6 +132,14 @@ pub struct RequestMessage {
     pub role: String,
     #[serde(default)]
     pub content: Option<Content>,
+    /// Calls made by the assistant in an earlier turn.
+    #[serde(default)]
+    pub tool_calls: Option<Vec<Value>>,
+    /// On a `tool` message: the call this is the result of.
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 /// Message content: a string, or a list of typed parts of which only text is supported.
@@ -157,8 +180,6 @@ impl CommonOptions {
     /// * `fallback_seed`: used when the request has no seed.
     pub fn generate_params(&self, remaining: usize, fallback_seed: u64) -> Result<GenerateParams, ApiError> {
         let unsupported = [
-            ("tools", is_set(&self.tools)),
-            ("tool_choice", matches!(&self.tool_choice, Some(Value::String(s)) if s != "none" && s != "auto") || matches!(&self.tool_choice, Some(Value::Object(_)))),
             ("functions", is_set(&self.functions)),
             ("logprobs", is_set(&self.logprobs)),
             ("top_logprobs", is_set(&self.top_logprobs)),
@@ -166,13 +187,6 @@ impl CommonOptions {
             ("n > 1", self.n.is_some_and(|n| n != 1)),
             ("frequency_penalty", self.frequency_penalty.is_some_and(|p| p != 0.0)),
             ("presence_penalty", self.presence_penalty.is_some_and(|p| p != 0.0)),
-            (
-                "response_format other than text",
-                self.response_format
-                    .as_ref()
-                    .and_then(|f| f.get("type"))
-                    .is_some_and(|t| t != "text"),
-            ),
         ];
         if let Some((name, _)) = unsupported.iter().find(|(_, used)| *used) {
             return Err(ApiError::invalid(format!("`{name}` is not supported by this server")));
@@ -217,7 +231,94 @@ impl CommonOptions {
             max_tokens,
             sampler,
             stop,
+            visible_special: Vec::new(),
+            constraint: None,
         })
+    }
+
+    /// The tool definitions the model may call, validated, and whether it must call one.
+    /// No tools when the request offers none or sets `tool_choice` to `"none"`.
+    pub fn tools(&self) -> Result<(Vec<Value>, ToolChoice), ApiError> {
+        let choice = match &self.tool_choice {
+            None | Some(Value::Null) => ToolChoice::Auto,
+            Some(Value::String(choice)) if choice == "auto" => ToolChoice::Auto,
+            Some(Value::String(choice)) if choice == "none" => return Ok((Vec::new(), ToolChoice::Auto)),
+            Some(Value::String(choice)) if choice == "required" => ToolChoice::Required,
+            Some(choice @ Value::Object(_)) => {
+                let name = choice.get("function").and_then(|f| f.get("name")).and_then(Value::as_str);
+                match (choice.get("type").and_then(Value::as_str), name) {
+                    (Some("function"), Some(name)) => ToolChoice::Function(name.to_string()),
+                    _ => {
+                        return Err(ApiError::invalid(
+                            "`tool_choice` object must be {\"type\": \"function\", \"function\": {\"name\": ...}}",
+                        ));
+                    }
+                }
+            }
+            Some(_) => {
+                return Err(ApiError::invalid(
+                    "`tool_choice` must be \"auto\", \"none\", \"required\" or a function choice",
+                ));
+            }
+        };
+        let tools = match &self.tools {
+            None | Some(Value::Null) => &Vec::new(),
+            Some(Value::Array(tools)) => tools,
+            Some(_) => return Err(ApiError::invalid("`tools` must be an array")),
+        };
+        let mut names = Vec::new();
+        for (i, tool) in tools.iter().enumerate() {
+            if tool.get("type").and_then(Value::as_str) != Some("function") {
+                return Err(ApiError::invalid(format!("tools[{i}]: only tools of type `function` are supported")));
+            }
+            let function = tool.get("function").filter(|f| f.is_object());
+            let name = function.and_then(|f| f.get("name")).and_then(Value::as_str).unwrap_or("");
+            if name.is_empty() {
+                return Err(ApiError::invalid(format!("tools[{i}]: `function.name` is required")));
+            }
+            if names.contains(&name) {
+                return Err(ApiError::invalid(format!("tools[{i}]: duplicate tool name `{name}`")));
+            }
+            names.push(name);
+        }
+        match &choice {
+            ToolChoice::Required if tools.is_empty() => {
+                return Err(ApiError::invalid("`tool_choice` is \"required\" but no tools are given"));
+            }
+            ToolChoice::Function(name) if !names.contains(&name.as_str()) => {
+                return Err(ApiError::invalid(format!("`tool_choice` names `{name}`, which is not among `tools`")));
+            }
+            _ => {}
+        }
+        Ok((tools.clone(), choice))
+    }
+
+    /// The grammar the whole reply must follow, from `response_format`: any JSON object
+    /// for `json_object`, the given schema for `json_schema`, none for `text`.
+    pub fn response_grammar(&self) -> Result<Option<Arc<Grammar>>, ApiError> {
+        let Some(format) = self.response_format.as_ref().filter(|f| !f.is_null()) else {
+            return Ok(None);
+        };
+        match format.get("type").and_then(Value::as_str) {
+            Some("text") => Ok(None),
+            Some("json_object") => Ok(Some(Grammar::any_object())),
+            Some("json_schema") => {
+                let schema = format
+                    .get("json_schema")
+                    .and_then(|s| s.get("schema"))
+                    .filter(|s| s.is_object())
+                    .ok_or_else(|| ApiError::invalid("`response_format.json_schema.schema` must be a JSON Schema object"))?;
+                Ok(Some(Grammar::from_schema(schema)))
+            }
+            _ => Err(ApiError::invalid(
+                "`response_format.type` must be \"text\", \"json_object\" or \"json_schema\"",
+            )),
+        }
+    }
+
+    /// Whether the request mentions tools at all (for endpoints that have none).
+    pub fn mentions_tools(&self) -> bool {
+        is_set(&self.tools) || is_set(&self.tool_choice)
     }
 
     pub fn include_usage(&self) -> bool {
@@ -254,10 +355,74 @@ impl ChatRequest {
                         text
                     }
                 };
-                Ok(ChatMessage::new(m.role.clone(), content))
+                let mut tool_calls = Vec::new();
+                for (j, call) in m.tool_calls.iter().flatten().enumerate() {
+                    tool_calls.push(
+                        request_tool_call(call)
+                            .map_err(|e| ApiError::invalid(format!("messages[{i}].tool_calls[{j}]: {e}")))?,
+                    );
+                }
+                if !tool_calls.is_empty() && m.role != "assistant" {
+                    return Err(ApiError::invalid(format!(
+                        "messages[{i}]: only assistant messages can have `tool_calls`"
+                    )));
+                }
+                Ok(ChatMessage {
+                    role: m.role.clone(),
+                    content,
+                    tool_calls,
+                    tool_call_id: m.tool_call_id.clone(),
+                    name: m.name.clone(),
+                })
             })
             .collect()
     }
+}
+
+/// A tool call as clients send it back: `{"id", "type": "function", "function": {"name",
+/// "arguments": "<JSON text>"}}`.
+fn request_tool_call(call: &Value) -> Result<ToolCall, String> {
+    let function = call.get("function").ok_or("`function` is required")?;
+    let name = function
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|n| !n.is_empty())
+        .ok_or("`function.name` is required")?;
+    let arguments = match function.get("arguments") {
+        None | Some(Value::Null) => Value::Object(Default::default()),
+        Some(Value::String(text)) if text.trim().is_empty() => Value::Object(Default::default()),
+        Some(Value::String(text)) => {
+            serde_json::from_str(text).map_err(|e| format!("`function.arguments` is not valid JSON: {e}"))?
+        }
+        Some(object @ Value::Object(_)) => object.clone(),
+        Some(_) => return Err("`function.arguments` must be a JSON string".into()),
+    };
+    Ok(ToolCall {
+        id: call.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
+        name: name.to_string(),
+        arguments,
+    })
+}
+
+/// Tool calls in the shape of a response (`index` only in streamed chunks).
+fn response_tool_calls(calls: &[ToolCall], with_index: bool) -> Value {
+    calls
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let mut call = serde_json::Map::new();
+            if with_index {
+                call.insert("index".into(), i.into());
+            }
+            call.insert("id".into(), c.id.clone().into());
+            call.insert("type".into(), "function".into());
+            call.insert(
+                "function".into(),
+                serde_json::json!({ "name": c.name, "arguments": c.arguments.to_string() }),
+            );
+            Value::Object(call)
+        })
+        .collect()
 }
 
 impl CompletionRequest {
@@ -329,18 +494,28 @@ impl ResponseMeta {
         m
     }
 
-    /// The complete (non-streaming) response.
-    pub fn full(&self, text: &str, finish: &str, usage: Usage) -> Value {
+    /// The complete (non-streaming) response. `calls` only applies to chat.
+    pub fn full(&self, text: &str, calls: &[ToolCall], finish: &str, usage: Usage) -> Value {
         let (object, choice) = match self.endpoint {
-            Endpoint::Chat => (
-                "chat.completion",
-                serde_json::json!({
-                    "index": 0,
-                    "message": { "role": "assistant", "content": text },
-                    "logprobs": null,
-                    "finish_reason": finish,
-                }),
-            ),
+            Endpoint::Chat => {
+                let mut message = serde_json::Map::new();
+                message.insert("role".into(), "assistant".into());
+                // As in the OpenAI API, a message that only calls tools has no content.
+                let content = if text.is_empty() && !calls.is_empty() { Value::Null } else { text.into() };
+                message.insert("content".into(), content);
+                if !calls.is_empty() {
+                    message.insert("tool_calls".into(), response_tool_calls(calls, false));
+                }
+                (
+                    "chat.completion",
+                    serde_json::json!({
+                        "index": 0,
+                        "message": message,
+                        "logprobs": null,
+                        "finish_reason": finish,
+                    }),
+                )
+            }
             Endpoint::Completion => (
                 "text_completion",
                 serde_json::json!({ "index": 0, "text": text, "logprobs": null, "finish_reason": finish }),
@@ -384,6 +559,18 @@ impl ResponseMeta {
             Endpoint::Completion => serde_json::json!({ "index": 0, "text": text, "finish_reason": null }),
         };
         self.chunk(vec![choice], None)
+    }
+
+    /// Chunk announcing tool calls, each complete with its arguments.
+    pub fn tool_calls_chunk(&self, calls: &[ToolCall]) -> Value {
+        self.chunk(
+            vec![serde_json::json!({
+                "index": 0,
+                "delta": { "tool_calls": response_tool_calls(calls, true) },
+                "finish_reason": null,
+            })],
+            None,
+        )
     }
 
     pub fn finish_chunk(&self, finish: &str) -> Value {
@@ -442,14 +629,11 @@ mod tests {
     #[test]
     fn unsupported_features_are_refused_not_ignored() {
         for extra in [
-            r#""tools":[{"type":"function"}]"#,
             r#""n":2"#,
             r#""logprobs":true"#,
-            r#""response_format":{"type":"json_object"}"#,
             r#""presence_penalty":0.5"#,
             r#""temperature":-1"#,
             r#""top_p":1.5"#,
-            r#""tool_choice":"required""#,
         ] {
             let r = chat(&format!(r#"{{"messages":[{{"role":"user","content":"x"}}],{extra}}}"#));
             let err = r.options.generate_params(10, 0).unwrap_err();
@@ -473,6 +657,88 @@ mod tests {
     }
 
     #[test]
+    fn tools_and_tool_choice() {
+        let with = |extra: &str| chat(&format!(r#"{{"messages":[{{"role":"user","content":"x"}}],{extra}}}"#));
+        let tool = r#"{"type":"function","function":{"name":"f","parameters":{}}}"#;
+        let tools = |extra: &str| with(extra).options.tools();
+        assert_eq!(tools(&format!(r#""tools":[{tool}]"#)).unwrap().1, ToolChoice::Auto);
+        assert_eq!(tools(&format!(r#""tools":[{tool}],"tool_choice":"auto""#)).unwrap().0.len(), 1);
+        assert!(tools(&format!(r#""tools":[{tool}],"tool_choice":"none""#)).unwrap().0.is_empty());
+        assert!(tools(r#""tools":[]"#).unwrap().0.is_empty());
+        assert!(tools(r#""n":1"#).unwrap().0.is_empty());
+        assert_eq!(tools(&format!(r#""tools":[{tool}],"tool_choice":"required""#)).unwrap().1, ToolChoice::Required);
+        assert_eq!(
+            tools(&format!(r#""tools":[{tool}],"tool_choice":{{"type":"function","function":{{"name":"f"}}}}"#)).unwrap().1,
+            ToolChoice::Function("f".into())
+        );
+        for bad in [
+            format!(r#""tools":[{tool}],"tool_choice":"always""#),
+            format!(r#""tools":[{tool}],"tool_choice":{{"type":"function","function":{{"name":"g"}}}}"#),
+            format!(r#""tools":[{tool}],"tool_choice":{{"name":"f"}}"#),
+            r#""tool_choice":"required""#.to_string(),
+            format!(r#""tools":[{tool},{tool}]"#),
+            r#""tools":[{"type":"function"}]"#.to_string(),
+            r#""tools":[{"type":"web_search"}]"#.to_string(),
+            r#""tools":"f""#.to_string(),
+        ] {
+            assert_eq!(tools(&bad).unwrap_err().status, 400, "{bad}");
+        }
+    }
+
+    #[test]
+    fn response_formats() {
+        let with = |format: &str| {
+            chat(&format!(r#"{{"messages":[{{"role":"user","content":"x"}}],"response_format":{format}}}"#))
+                .options
+                .response_grammar()
+        };
+        assert!(with(r#"{"type":"text"}"#).unwrap().is_none());
+        assert!(with("null").unwrap().is_none());
+        assert!(with(r#"{"type":"json_object"}"#).unwrap().is_some());
+        assert!(with(r#"{"type":"json_schema","json_schema":{"name":"n","schema":{"type":"object"}}}"#).unwrap().is_some());
+        for bad in [r#"{"type":"json_schema"}"#, r#"{"type":"json_schema","json_schema":{"name":"n"}}"#, r#"{"type":"xml"}"#, r#"{}"#] {
+            assert_eq!(with(bad).unwrap_err().status, 400, "{bad}");
+        }
+    }
+
+    #[test]
+    fn tool_messages_round_trip() {
+        let r = chat(
+            r#"{"messages":[{"role":"user","content":"x"},
+                {"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function",
+                  "function":{"name":"f","arguments":"{\"a\": 1}"}}]},
+                {"role":"tool","tool_call_id":"call_1","content":"42"}]}"#,
+        );
+        let m = r.messages().unwrap();
+        assert_eq!(m[1].content, "");
+        assert_eq!(
+            m[1].tool_calls,
+            [ToolCall { id: "call_1".into(), name: "f".into(), arguments: serde_json::json!({"a": 1}) }]
+        );
+        assert_eq!((m[2].role.as_str(), m[2].tool_call_id.as_deref()), ("tool", Some("call_1")));
+
+        for bad in [
+            r#"{"role":"assistant","tool_calls":[{"function":{"name":"f","arguments":"{not json"}}]}"#,
+            r#"{"role":"assistant","tool_calls":[{"function":{"arguments":"{}"}}]}"#,
+            r#"{"role":"user","content":"x","tool_calls":[{"function":{"name":"f"}}]}"#,
+        ] {
+            assert!(chat(&format!(r#"{{"messages":[{bad}]}}"#)).messages().is_err(), "{bad}");
+        }
+
+        let meta = ResponseMeta { endpoint: Endpoint::Chat, id: "c".into(), created: 1, model: "m".into() };
+        let calls = [ToolCall { id: "call_9".into(), name: "f".into(), arguments: serde_json::json!({"a": 1}) }];
+        let full = meta.full("", &calls, "tool_calls", Usage::new(1, 1, 0));
+        let message = &full["choices"][0]["message"];
+        assert!(message["content"].is_null());
+        assert_eq!(message["tool_calls"][0]["id"], "call_9");
+        assert_eq!(message["tool_calls"][0]["function"]["arguments"], r#"{"a":1}"#);
+        assert!(message["tool_calls"][0].get("index").is_none());
+        let chunk = meta.tool_calls_chunk(&calls);
+        assert_eq!(chunk["choices"][0]["delta"]["tool_calls"][0]["index"], 0);
+        assert_eq!(chunk["choices"][0]["delta"]["tool_calls"][0]["function"]["name"], "f");
+    }
+
+    #[test]
     fn completion_prompt_forms() {
         let one: CompletionRequest = serde_json::from_str(r#"{"prompt":"a"}"#).unwrap();
         assert_eq!(one.prompt().unwrap(), "a");
@@ -490,7 +756,7 @@ mod tests {
             created: 5,
             model: "m".into(),
         };
-        let full = meta.full("hi", "stop", Usage::new(3, 2, 1));
+        let full = meta.full("hi", &[], "stop", Usage::new(3, 2, 1));
         assert_eq!(full["object"], "chat.completion");
         assert_eq!(full["choices"][0]["message"]["content"], "hi");
         assert_eq!(full["usage"]["total_tokens"], 5);
@@ -507,7 +773,7 @@ mod tests {
             ..meta
         };
         assert!(meta.role_chunk().is_none());
-        assert_eq!(meta.full("t", "stop", Usage::new(1, 1, 0))["choices"][0]["text"], "t");
+        assert_eq!(meta.full("t", &[], "stop", Usage::new(1, 1, 0))["choices"][0]["text"], "t");
         assert_eq!(meta.text_chunk("x")["choices"][0]["text"], "x");
     }
 }
