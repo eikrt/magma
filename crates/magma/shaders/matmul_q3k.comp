@@ -1,29 +1,43 @@
 #version 460
 // Q3_K weights, repacked per 256-element block as 29 words:
-//   [0] d (f32)  [1..5) 16 signed sub-block scales  [5..13) 32 mask bytes  [13..29) 64 code bytes
+//   [0] d (f32)  [1..5) 16 signed sub-block scales  [5..29) 256 three-bit codes
 #define BLOCK_WORDS 29u
 #define BLOCK_ELEMS 256u
 #define UNITS 4u
 #include "include/matmul.glsl"
-#include "include/kquant.glsl"
 
 #define SCALES 1u
-#define MASKS 5u
-#define CODES 13u
+#define CODES 5u
 
 float sub_scale(uint wb, uint is) {
     return float(bitfieldExtract(int(w[wb + SCALES + (is >> 2)]), int(is & 3u) * 8, 8));
 }
 
-// The block is eight groups of 32 elements; unit u covers groups 2u and 2u + 1. Element l of
-// group g has two low bits at bit 2 * (g % 4) of code byte l in half g / 4, and a third bit
-// at bit g of mask byte l; its value is d * scale * (low + 4 * third - 4), with one scale
-// per 16 elements. sum(q*x) and sum(x) are accumulated separately.
+// One step of four elements: step K of the group, in sub-block HF, with the elements' codes
+// in the low twelve bits of Q (an expression in `c`, the group's three code words).
+#define STEP(K, HF, Q) \
+    { \
+        vec4 a[TOKS]; \
+        for (uint t = 0u; t < TOKS; t++) { \
+            a[t] = x[xb[t] + g * 8u + K]; \
+            sx[HF * TOKS + t] += dot(a[t], vec4(1.0)); \
+        } \
+        for (uint r = 0u; r < ROWS; r++) { \
+            const uvec3 c = codes[r]; \
+            const vec4 v = vec4((uvec4(Q) >> uvec4(0u, 3u, 6u, 9u)) & 7u); \
+            for (uint t = 0u; t < TOKS; t++) { \
+                sq[HF * NACC + r * TOKS + t] += dot(v, a[t]); \
+            } \
+        } \
+    }
+
+// The block is eight groups of 32 elements; unit u covers groups 2u and 2u + 1. A group's
+// codes are 96 bits in three words, element l at bit 3l; an element's value is
+// d * scale * (code - 4), with one scale per 16 elements. sum(code*x) and sum(x) are
+// accumulated separately.
 void unit_dot(inout float acc[NACC], const uint wb[ROWS], const uint xb[TOKS], uint u) {
     for (uint gg = 0u; gg < 2u; gg++) {
         const uint g = 2u * u + gg;
-        const int shift = int(g & 3u) * 2;
-        const int mbit = int(g);
         float sq[2 * NACC];
         for (uint j = 0u; j < 2u * NACC; j++) {
             sq[j] = 0.0;
@@ -32,22 +46,19 @@ void unit_dot(inout float acc[NACC], const uint wb[ROWS], const uint xb[TOKS], u
         for (uint t = 0u; t < 2u * TOKS; t++) {
             sx[t] = 0.0;
         }
-        for (uint k = 0u; k < 8u; k++) {
-            const uint hf = k >> 2;
-            vec4 a[TOKS];
-            for (uint t = 0u; t < TOKS; t++) {
-                a[t] = x[xb[t] + g * 8u + k];
-                sx[hf * TOKS + t] += dot(a[t], vec4(1.0));
-            }
-            for (uint r = 0u; r < ROWS; r++) {
-                const uint q = w[wb[r] + CODES + (g >> 2) * 8u + k];
-                const uint m = w[wb[r] + MASKS + k];
-                const vec4 v = vec4(BYTES_FIELD(q, shift, 2) + 4u * BYTES_FIELD(m, mbit, 1));
-                for (uint t = 0u; t < TOKS; t++) {
-                    sq[hf * NACC + r * TOKS + t] += dot(v, a[t]);
-                }
-            }
+        uvec3 codes[ROWS];
+        for (uint r = 0u; r < ROWS; r++) {
+            const uint at = wb[r] + CODES + g * 3u;
+            codes[r] = uvec3(w[at], w[at + 1u], w[at + 2u]);
         }
+        STEP(0u, 0u, c.x)
+        STEP(1u, 0u, c.x >> 12)
+        STEP(2u, 0u, (c.x >> 24) | (c.y << 8))
+        STEP(3u, 0u, c.y >> 4)
+        STEP(4u, 1u, c.y >> 16)
+        STEP(5u, 1u, (c.y >> 28) | (c.z << 4))
+        STEP(6u, 1u, c.z >> 8)
+        STEP(7u, 1u, c.z >> 20)
         for (uint r = 0u; r < ROWS; r++) {
             const float d = uintBitsToFloat(w[wb[r]]);
             const float s0 = sub_scale(wb[r], 2u * g);

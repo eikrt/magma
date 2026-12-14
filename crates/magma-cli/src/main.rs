@@ -474,7 +474,9 @@ fn bench(
     let prompt_time = start.elapsed();
 
     if profile {
-        vulkan.as_mut().expect("checked above").enable_profiling()?;
+        let v = vulkan.as_mut().expect("checked above");
+        v.enable_profiling()?;
+        v.reset_host_profile();
     }
     let backend: &mut dyn Backend = match (&mut vulkan, &mut other) {
         (Some(v), _) => v,
@@ -505,6 +507,10 @@ fn bench(
                 ms / gen_tokens.max(1) as f64,
                 n / gen_tokens.max(1) as u64
             );
+        }
+        println!("Host time per generated token:");
+        for (name, ms) in v.host_profile() {
+            println!("  {name:<12} {:>8.3} ms/token", ms / gen_tokens.max(1) as f64);
         }
     }
     Ok(())

@@ -4,9 +4,13 @@
 // towards storing the token's value under its key, and is read with its query:
 //   S *= decay;  S[j] += k * beta * (v[j] - S[j] . k);  out[j] = S[j] . q / sqrt(dim)
 // with beta = sigmoid(b) and decay = exp(softplus(alpha + dt_bias) * a).
-// Rows are independent: one invocation per (row, value head) walks the tokens.
+// Rows are independent. A workgroup walks the tokens for ROWS rows of one value head, with
+// LANES invocations sharing each row: they split its elements between them and combine
+// their partial dot products through shared memory.
 // Memories, queries and keys are read four elements at a time: `dim` and `s_off` are
 // multiples of four.
+#define LANES 8u
+#define ROWS 8u
 layout(local_size_x = 64) in;
 
 layout(set = 0, binding = 0) buffer State { vec4 state[]; };           // from s_off: [n_v][dim][dim]
@@ -27,16 +31,20 @@ layout(push_constant) uniform Params {
     float scale;
 } pc;
 
+shared float part[LANES * ROWS];
+
 void main() {
-    const uint j = gl_GlobalInvocationID.x;
-    if (j >= pc.dim) {
-        return;
-    }
-    const uint vh = gl_GlobalInvocationID.y;
+    const uint i = gl_LocalInvocationID.x;
+    const uint lane = i % LANES;
+    const uint first = i - lane; // the row's first invocation
+    const uint j = gl_WorkGroupID.x * ROWS + i / LANES;
+    // Rows past the end read the last row and write nothing.
+    const bool live = j < pc.dim;
+    const uint vh = gl_WorkGroupID.y;
     // Value heads share the key heads in turn.
     const uint kh = vh % pc.n_k;
     const uint d4 = pc.dim / 4u;
-    const uint row = pc.s_off / 4u + (vh * pc.dim + j) * d4;
+    const uint row = pc.s_off / 4u + (vh * pc.dim + min(j, pc.dim - 1u)) * d4;
     const uint qk_stride = 2u * pc.n_k * d4;
 
     for (uint t = 0u; t < pc.n_tok; t++) {
@@ -48,17 +56,35 @@ void main() {
         const float decay = exp(soft * rates[pc.n_v + vh]);
 
         vec4 sk = vec4(0.0);
-        for (uint e = 0u; e < d4; e++) {
+        for (uint e = lane; e < d4; e += LANES) {
             sk += state[row + e] * qk[kb + e];
         }
-        const float stored = decay * dot(sk, vec4(1.0));
-        const float delta = (val[pc.v_off + t * pc.v_stride + vh * pc.dim + j] - stored) * beta;
+        part[i] = dot(sk, vec4(1.0));
+        barrier();
+        float stored = 0.0;
+        for (uint l = 0u; l < LANES; l++) {
+            stored += part[first + l];
+        }
+        barrier();
+
+        const float delta = (val[pc.v_off + t * pc.v_stride + vh * pc.dim + min(j, pc.dim - 1u)] - decay * stored) * beta;
         vec4 sq = vec4(0.0);
-        for (uint e = 0u; e < d4; e++) {
+        for (uint e = lane; e < d4; e += LANES) {
             const vec4 s = state[row + e] * decay + qk[kb + e] * delta;
-            state[row + e] = s;
+            if (live) {
+                state[row + e] = s;
+            }
             sq += s * qk[qb + e];
         }
-        outp[(t * pc.n_v + vh) * pc.dim + j] = dot(sq, vec4(1.0)) * pc.scale;
+        part[i] = dot(sq, vec4(1.0));
+        barrier();
+        if (lane == 0u && live) {
+            float read = 0.0;
+            for (uint l = 0u; l < LANES; l++) {
+                read += part[first + l];
+            }
+            outp[(t * pc.n_v + vh) * pc.dim + j] = read * pc.scale;
+        }
+        barrier();
     }
 }

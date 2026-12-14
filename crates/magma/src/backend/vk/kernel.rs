@@ -129,9 +129,25 @@ pub struct Recorder<'a> {
     gpu: &'a Gpu,
     cmd: vk::CommandBuffer,
     profile: Option<&'a Profile>,
+    /// Inside [`Recorder::together`]: barriers are put off until it ends.
+    held: std::cell::Cell<bool>,
+    /// A barrier was put off.
+    owed: std::cell::Cell<bool>,
 }
 
 impl Recorder<'_> {
+    /// Record the commands of `record` without barriers between them, so the GPU may run
+    /// them at the same time, and one barrier after them. None of them may read or
+    /// overwrite what another one writes.
+    pub fn together(&self, record: impl FnOnce()) {
+        assert!(!self.held.replace(true), "together: nested");
+        record();
+        self.held.set(false);
+        if self.owed.replace(false) {
+            self.barrier();
+        }
+    }
+
     /// Bind `buffers` to bindings `0..`, set the push constants and dispatch. Followed by a
     /// barrier so later commands see the results.
     fn dispatch<P: Pod>(&self, kernel: &Kernel, buffers: &[&Buffer], push: &P, groups: [u32; 3]) {
@@ -221,6 +237,10 @@ impl Recorder<'_> {
 
     /// Make all writes so far visible to every later compute or transfer command.
     fn barrier(&self) {
+        if self.held.get() {
+            self.owed.set(true);
+            return;
+        }
         use vk::AccessFlags as A;
         use vk::PipelineStageFlags as S;
         let barrier = [vk::MemoryBarrier::default()
@@ -248,6 +268,8 @@ pub struct Runner {
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
     profile: Option<Profile>,
+    /// Host time spent recording commands, and submitting and waiting for them.
+    pub host_time: [std::time::Duration; 2],
 }
 
 /// Per-kernel GPU time, measured with timestamp queries around every dispatch.
@@ -299,6 +321,7 @@ impl Runner {
             cmd: vk::CommandBuffer::null(),
             fence: vk::Fence::null(),
             profile: None,
+            host_time: Default::default(),
         };
         let info = vk::CommandBufferAllocateInfo::default()
             .command_pool(pool)
@@ -357,11 +380,16 @@ impl Runner {
             // SAFETY: recording state; the pool is alive and not in use by pending work.
             unsafe { d.cmd_reset_query_pool(self.cmd, p.pool, 0, Profile::CAPACITY * 2) };
         }
+        let started = std::time::Instant::now();
         record(&Recorder {
             gpu: &self.gpu,
             cmd: self.cmd,
             profile: self.profile.as_ref(),
+            held: Default::default(),
+            owed: Default::default(),
         });
+        self.host_time[0] += started.elapsed();
+        let started = std::time::Instant::now();
         let cmds = [self.cmd];
         let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
         // SAFETY: the buffer was begun above; the fence is unsignaled (reset below after use);
@@ -378,6 +406,7 @@ impl Runner {
             waited.map_err(vk_err("waiting for the GPU"))?;
             d.reset_fences(&[self.fence]).map_err(vk_err("resetting a fence"))?;
         }
+        self.host_time[1] += started.elapsed();
         if let Some(p) = &mut self.profile {
             let names = std::mem::take(&mut *p.pending.borrow_mut());
             let mut stamps = vec![0u64; names.len() * 2];
@@ -728,8 +757,10 @@ impl Kernels {
 
     pub fn new(gpu: &Arc<Gpu>) -> Result<Self> {
         // Each invocation below `rows * tokens` reduces one output of its workgroup.
-        const _: () = assert!(MATMUL_DECODE.0 * MATMUL_DECODE.1 <= Kernels::MATMUL_LOCAL);
-        const _: () = assert!(MATMUL_BATCH.0 * MATMUL_BATCH.1 <= Kernels::MATMUL_LOCAL_BATCH);
+        const _: () = assert!(MATMUL_DECODE.0 * MATMUL_DECODE.1 * MATMUL_DECODE.2 <= Kernels::MATMUL_LOCAL);
+        const _: () = assert!(MATMUL_BATCH.0 * MATMUL_BATCH.1 * MATMUL_BATCH.2 <= Kernels::MATMUL_LOCAL_BATCH);
+        const _: () = assert!(Kernels::MATMUL_LOCAL % MATMUL_DECODE.2 == 0);
+        const _: () = assert!(Kernels::MATMUL_LOCAL_BATCH % MATMUL_BATCH.2 == 0);
         let mut matmul = HashMap::new();
         let mut matmul_batch = HashMap::new();
         for (name, batch_name) in [
@@ -778,12 +809,12 @@ impl Kernels {
         // Batches use the kernels that share weight decoding between tokens; single tokens
         // the ones that share activation loads between rows.
         let batch = n_tok as u32 >= MATMUL_BATCH.1;
-        let ((rows, toks), kernel) = if batch {
+        let ((rows, toks, sets), kernel) = if batch {
             (MATMUL_BATCH, &self.matmul_batch[w.layout.kernel])
         } else {
             (MATMUL_DECODE, &self.matmul[w.layout.kernel])
         };
-        let row_groups = (w.n_out as u32).div_ceil(rows);
+        let row_groups = (w.n_out as u32).div_ceil(rows * sets);
         let groups_x = row_groups.min(MATMUL_GROUPS_X);
         let params = MatmulParams {
             n_blocks: (w.n_in / w.layout.block_elems) as u32,
@@ -1176,7 +1207,8 @@ impl Kernels {
             &self.delta,
             &[state, qk, v.buffer, beta_alpha, rates, out],
             &params,
-            [(dim as u32).div_ceil(64), n_v as u32, 1],
+            // Eight rows per workgroup (ROWS in the shader).
+            [(dim as u32).div_ceil(8), n_v as u32, 1],
         );
     }
 }

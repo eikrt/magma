@@ -7,13 +7,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 // Matmul workgroup shapes, tuned on an RX 6700 XT (RADV) with `magma bench`. They can be
-// overridden at build time for experiments, e.g. `MAGMA_TUNE_DECODE=2,1 cargo build`.
-// rows * tokens must not exceed the workgroup sizes in `Kernels` (src/backend/vk/kernel.rs).
+// overridden at build time for experiments, e.g. `MAGMA_TUNE_DECODE=2,1,8 cargo build`.
+// sets * rows * tokens must not exceed the workgroup sizes in `Kernels`
+// (src/backend/vk/kernel.rs), which must be multiples of `sets`.
 
-/// (rows, tokens) handled by one matmul workgroup when decoding a single token.
-const MATMUL_DECODE: (u32, u32) = (4, 1);
-/// (rows, tokens) handled by one matmul workgroup when evaluating a batch of tokens.
-const MATMUL_BATCH: (u32, u32) = (8, 4);
+/// (rows, tokens, sets of rows) handled by one matmul workgroup when decoding a single token.
+const MATMUL_DECODE: (u32, u32, u32) = (2, 1, 4);
+/// (rows, tokens, sets of rows) handled by one matmul workgroup when evaluating a batch of
+/// tokens.
+const MATMUL_BATCH: (u32, u32, u32) = (8, 2, 2);
 
 fn main() {
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
@@ -36,26 +38,26 @@ fn main() {
     // (name suffix, rows per workgroup, tokens per workgroup).
     println!("cargo::rerun-if-env-changed=MAGMA_TUNE_DECODE");
     println!("cargo::rerun-if-env-changed=MAGMA_TUNE_BATCH");
-    let tune = |var: &str, default: (u32, u32)| -> (u32, u32) {
+    let tune = |var: &str, default: (u32, u32, u32)| -> (u32, u32, u32) {
         env::var(var)
             .ok()
             .and_then(|v| {
-                let (r, t) = v.split_once(',')?;
-                Some((r.trim().parse().ok()?, t.trim().parse().ok()?))
+                let mut parts = v.split(',').map(|p| p.trim().parse::<u32>().ok());
+                Some((parts.next()??, parts.next()??, parts.next().unwrap_or(Some(default.2))?))
             })
             .unwrap_or(default)
     };
     let decode = tune("MAGMA_TUNE_DECODE", MATMUL_DECODE);
     let batch = tune("MAGMA_TUNE_BATCH", MATMUL_BATCH);
-    let shapes: [(&str, u32, u32); 2] = [("", decode.0, decode.1), ("_batch", batch.0, batch.1)];
+    let shapes = [("", decode), ("_batch", batch)];
     let mut jobs: Vec<(String, String, Vec<String>)> = Vec::new();
     for name in &names {
         if name.starts_with("matmul_") {
-            for (suffix, rows, toks) in shapes {
+            for (suffix, (rows, toks, sets)) in shapes {
                 jobs.push((
                     name.clone(),
                     format!("{name}{suffix}"),
-                    vec![format!("-DROWS={rows}"), format!("-DTOKS={toks}")],
+                    vec![format!("-DROWS={rows}"), format!("-DTOKS={toks}"), format!("-DSETS={sets}")],
                 ));
             }
         } else {
@@ -64,10 +66,10 @@ fn main() {
     }
 
     let mut table = format!(
-        "/// (rows, tokens) per workgroup of the decode-shaped matmul kernels.\n\
-         pub const MATMUL_DECODE: (u32, u32) = {decode:?};\n\
-         /// (rows, tokens) per workgroup of the `_batch` matmul kernels.\n\
-         pub const MATMUL_BATCH: (u32, u32) = {batch:?};\n\
+        "/// (rows, tokens, sets of rows) per workgroup of the decode-shaped matmul kernels.\n\
+         pub const MATMUL_DECODE: (u32, u32, u32) = {decode:?};\n\
+         /// (rows, tokens, sets of rows) per workgroup of the `_batch` matmul kernels.\n\
+         pub const MATMUL_BATCH: (u32, u32, u32) = {batch:?};\n\
          pub static SHADERS: &[(&str, &[u8])] = &[\n"
     );
     for (source, name, defines) in &jobs {

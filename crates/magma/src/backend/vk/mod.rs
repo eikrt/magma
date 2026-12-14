@@ -164,6 +164,8 @@ pub struct VkBackend {
     n_ctx: usize,
     n_past: usize,
     device_bytes: u64,
+    /// Host time spent looking up embeddings and reading back logits.
+    host_time: [std::time::Duration; 2],
 }
 
 fn unsupported(what: &str) -> Error {
@@ -392,6 +394,7 @@ impl VkBackend {
             n_ctx,
             n_past: 0,
             device_bytes: device_bytes.get(),
+            host_time: Default::default(),
         })
     }
 
@@ -407,6 +410,23 @@ impl VkBackend {
     /// `(kernel, dispatches, total milliseconds)` since profiling was enabled, slowest first.
     pub fn profile(&self) -> Vec<(&'static str, u64, f64)> {
         self.runner.profile()
+    }
+
+    /// Host time by phase, in milliseconds, since the backend was created or
+    /// [`VkBackend::reset_host_profile`] was called.
+    pub fn host_profile(&self) -> [(&'static str, f64); 4] {
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+        [
+            ("embed", ms(self.host_time[0])),
+            ("record", ms(self.runner.host_time[0])),
+            ("submit+wait", ms(self.runner.host_time[1])),
+            ("read logits", ms(self.host_time[1])),
+        ]
+    }
+
+    pub fn reset_host_profile(&mut self) {
+        self.host_time = Default::default();
+        self.runner.host_time = Default::default();
     }
 
     /// Video memory held by weights, caches and activations, in bytes (saved recurrent
@@ -435,8 +455,10 @@ impl Backend for VkBackend {
             head_dim,
         };
 
+        let started = std::time::Instant::now();
         let embd = ops::embed(model, &model.tensors.token_embd, tokens)?;
         self.scratch.embd.write_f32(0, &embd);
+        self.host_time[0] += started.elapsed();
 
         let (k, s) = (&self.kernels, &self.scratch);
         let (layers, rope_table, output_norm, output) =
@@ -458,6 +480,24 @@ impl Backend for VkBackend {
                 }
             };
 
+            // `dst = W h + b` for every part of every `(parts, dst, stride)`. The matmuls are
+            // independent (parts write columns of their own), so they run together.
+            let project = |sets: &[(&[Part], &Buffer, usize)]| {
+                let parts = || sets.iter().flat_map(|&(parts, dst, stride)| parts.iter().map(move |p| (p, Rows::new(dst, p.column, stride))));
+                rec.together(|| {
+                    for (p, out) in parts() {
+                        k.matmul(rec, &p.weight, h, out, n, false);
+                    }
+                });
+                rec.together(|| {
+                    for (p, out) in parts() {
+                        if let Some(bias) = &p.bias {
+                            k.add_bias(rec, bias, out, p.weight.n_out, n);
+                        }
+                    }
+                });
+            };
+
             for l in layers {
                 k.rms_norm(rec, x, &l.attn_norm, h, n_embd, n, c.norm_eps);
                 match &l.mixer {
@@ -474,9 +514,7 @@ impl Backend for VkBackend {
                         let q_head = if *gated { 2 * head_dim } else { head_dim };
                         let q_width = c.n_head * q_head;
                         let width = q_width + 2 * kv_dim;
-                        for p in qkv {
-                            linear(p, h, &s.qkv, width, n, false);
-                        }
+                        project(&[(qkv, &s.qkv, width)]);
                         let rot = c.rope.n_rot;
 
                         let mut q = Rows::new(&s.qkv, 0, width);
@@ -521,12 +559,7 @@ impl Backend for VkBackend {
                         let (dim, n_k, n_v) = (d.head_dim, d.n_k_heads, d.n_v_heads);
                         let (key_dim, value_dim, conv_dim) = (d.key_dim(), d.value_dim(), d.conv_dim());
                         let width = conv_dim + value_dim;
-                        for p in qkvz {
-                            linear(p, h, &s.qkv, width, n, false);
-                        }
-                        for p in beta_alpha {
-                            linear(p, h, &s.beta_alpha, 2 * n_v, n, false);
-                        }
+                        project(&[(qkvz, &s.qkv, width), (beta_alpha, &s.beta_alpha, 2 * n_v)]);
 
                         // Queries, keys and values first pass a short causal convolution.
                         let history = state + d.state_len();
@@ -550,9 +583,7 @@ impl Backend for VkBackend {
 
                 // Feed-forward.
                 k.rms_norm(rec, x, &l.ffn_norm, h, n_embd, n, c.norm_eps);
-                for p in &l.gate_up {
-                    linear(p, h, &s.up, 2 * c.n_ff, n, false);
-                }
+                project(&[(&l.gate_up, &s.up, 2 * c.n_ff)]);
                 k.swiglu(rec, &s.up, &s.act, c.n_ff, n);
                 linear(&l.ffn_down, Rows::new(&s.act, 0, c.n_ff), &s.x, n_embd, n, true);
             }
@@ -564,7 +595,10 @@ impl Backend for VkBackend {
 
         self.recurrent.pending = None;
         self.n_past += n;
-        Ok(self.scratch.logits.read_f32(0, c.n_vocab))
+        let started = std::time::Instant::now();
+        let logits = self.scratch.logits.read_f32(0, c.n_vocab);
+        self.host_time[1] += started.elapsed();
+        Ok(logits)
     }
 
     fn n_past(&self) -> usize {
