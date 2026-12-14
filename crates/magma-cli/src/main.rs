@@ -1,0 +1,502 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use magma::backend::Backend;
+use magma::backend::cpu::CpuBackend;
+use magma::backend::vk::{GpuOptions, VkBackend};
+use magma::gguf::Gguf;
+use magma::sampler::SamplerParams;
+use magma::session::{GenerateParams, Session};
+use magma::Model;
+use std::io::Write;
+use std::sync::Arc;
+
+#[derive(Parser)]
+#[command(name = "magma", version, about = "A GGUF runtime on Vulkan")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Print a model's metadata and tensor table.
+    Inspect {
+        /// Path to a .gguf file (the first shard of a split set).
+        model: PathBuf,
+        /// List every tensor instead of a per-type summary.
+        #[arg(long)]
+        tensors: bool,
+    },
+    /// Show how a text is split into tokens.
+    Tokenize {
+        model: PathBuf,
+        text: String,
+        /// Treat special tokens written in the text (e.g. `<|user|>`) as plain text.
+        #[arg(long)]
+        no_special: bool,
+        /// Print only the token ids, space separated.
+        #[arg(long)]
+        ids: bool,
+    },
+    /// Generate a continuation of a prompt.
+    Run(RunArgs),
+    /// Compare the Vulkan backend's logits with the CPU reference, position by position.
+    Verify {
+        #[arg(short, long)]
+        model: PathBuf,
+        #[arg(short, long, default_value = "The quick brown fox jumps over the lazy dog. In 1969, humans first")]
+        prompt: String,
+        /// Tokens to generate greedily (with the CPU reference) after the prompt.
+        #[arg(short = 'n', long, default_value_t = 8)]
+        steps: usize,
+        /// Largest allowed difference between any two logits.
+        #[arg(long, default_value_t = 0.02)]
+        tolerance: f32,
+    },
+    /// Measure prompt and generation speed.
+    Bench {
+        #[arg(short, long)]
+        model: PathBuf,
+        /// Prompt length in tokens.
+        #[arg(long, default_value_t = 256)]
+        prompt_tokens: usize,
+        /// Tokens to generate.
+        #[arg(short = 'n', long, default_value_t = 64)]
+        gen_tokens: usize,
+        #[arg(short, long, default_value_t = 4096)]
+        ctx: usize,
+        #[arg(long, value_enum, default_value_t = BackendKind::Vulkan)]
+        backend: BackendKind,
+        /// Print GPU time per kernel for the generation phase (Vulkan only).
+        #[arg(long)]
+        profile: bool,
+    },
+    /// Print the most likely next tokens after a prompt, with their probabilities.
+    Top {
+        #[arg(short, long)]
+        model: PathBuf,
+        #[arg(short, long)]
+        prompt: String,
+        #[arg(short, default_value_t = 10)]
+        k: usize,
+        #[arg(short, long, default_value_t = 4096)]
+        ctx: usize,
+        #[arg(long, value_enum, default_value_t = BackendKind::Vulkan)]
+        backend: BackendKind,
+    },
+}
+
+#[derive(clap::Args)]
+struct RunArgs {
+    #[arg(short, long)]
+    model: PathBuf,
+    #[arg(short, long)]
+    prompt: String,
+    /// Maximum number of tokens to generate.
+    #[arg(short = 'n', long, default_value_t = 128)]
+    max_tokens: usize,
+    /// Context size in tokens.
+    #[arg(short, long, default_value_t = 4096)]
+    ctx: usize,
+    #[arg(long, value_enum, default_value_t = BackendKind::Vulkan)]
+    backend: BackendKind,
+    /// Sampling temperature; 0 is greedy.
+    #[arg(long, default_value_t = 0.8)]
+    temp: f32,
+    #[arg(long, default_value_t = 40)]
+    top_k: usize,
+    #[arg(long, default_value_t = 0.95)]
+    top_p: f32,
+    #[arg(long, default_value_t = 0.05)]
+    min_p: f32,
+    #[arg(long, default_value_t = 1.0)]
+    repeat_penalty: f32,
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+    /// Stop when this string is generated (repeatable).
+    #[arg(long)]
+    stop: Vec<String>,
+    /// Treat special tokens written in the prompt as plain text.
+    #[arg(long)]
+    no_special: bool,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum BackendKind {
+    /// Reference implementation; slow.
+    Cpu,
+    /// Vulkan compute.
+    Vulkan,
+}
+
+fn make_backend(kind: BackendKind, model: &Arc<Model>, n_ctx: usize) -> Result<Box<dyn Backend>> {
+    Ok(match kind {
+        BackendKind::Cpu => Box::new(CpuBackend::new(model.clone(), n_ctx)?),
+        BackendKind::Vulkan => {
+            let start = std::time::Instant::now();
+            let backend = VkBackend::new(model.clone(), n_ctx, &GpuOptions::from_env())?;
+            eprintln!(
+                "[vulkan] {}: {:.2} GiB of video memory in use, loaded in {:.2?}",
+                backend.gpu().name(),
+                backend.device_bytes() as f64 / (1u64 << 30) as f64,
+                start.elapsed()
+            );
+            Box::new(backend)
+        }
+    })
+}
+
+fn main() -> Result<()> {
+    match Cli::parse().command {
+        Command::Inspect { model, tensors } => inspect(&model, tensors),
+        Command::Tokenize {
+            model,
+            text,
+            no_special,
+            ids,
+        } => tokenize(&model, &text, !no_special, ids),
+        Command::Run(args) => run(args),
+        Command::Verify {
+            model,
+            prompt,
+            steps,
+            tolerance,
+        } => verify(&model, &prompt, steps, tolerance),
+        Command::Bench {
+            model,
+            prompt_tokens,
+            gen_tokens,
+            ctx,
+            backend,
+            profile,
+        } => bench(&model, prompt_tokens, gen_tokens, ctx, backend, profile),
+        Command::Top {
+            model,
+            prompt,
+            k,
+            ctx,
+            backend,
+        } => top(&model, &prompt, k, ctx, backend),
+    }
+}
+
+fn inspect(path: &PathBuf, list_tensors: bool) -> Result<()> {
+    let gguf = Gguf::open(path).with_context(|| format!("opening {}", path.display()))?;
+
+    for p in gguf.paths() {
+        println!("file: {}", p.display());
+    }
+    println!(
+        "GGUF v{}, {} metadata keys, {} tensors",
+        gguf.version,
+        gguf.metadata().len(),
+        gguf.tensors().len()
+    );
+
+    println!("\nmetadata:");
+    for (key, value) in gguf.metadata() {
+        println!("  {key} = {value}");
+    }
+
+    let mut by_type: BTreeMap<String, (usize, u64, u64)> = BTreeMap::new();
+    let (mut total_elems, mut total_bytes) = (0u64, 0u64);
+    for t in gguf.tensors() {
+        let bytes = t.byte_size().unwrap_or(0);
+        let e = by_type.entry(t.ty.to_string()).or_default();
+        e.0 += 1;
+        e.1 += t.n_elements();
+        e.2 += bytes;
+        total_elems += t.n_elements();
+        total_bytes += bytes;
+    }
+    println!("\ntensors by type:");
+    for (ty, (count, elems, bytes)) in &by_type {
+        println!(
+            "  {ty:<6} {count:>5} tensors  {:>9.1} M params  {:>9.1} MiB",
+            *elems as f64 / 1e6,
+            *bytes as f64 / (1 << 20) as f64
+        );
+    }
+    println!(
+        "  total  {:>5} tensors  {:>9.1} M params  {:>9.1} MiB  ({:.2} bits/weight)",
+        gguf.tensors().len(),
+        total_elems as f64 / 1e6,
+        total_bytes as f64 / (1 << 20) as f64,
+        total_bytes as f64 * 8.0 / total_elems.max(1) as f64
+    );
+
+    if list_tensors {
+        println!("\ntensors:");
+        for t in gguf.tensors() {
+            println!("  {:<40} {:<6} {:?}", t.name, t.ty.to_string(), t.dims);
+        }
+    }
+    Ok(())
+}
+
+fn open_model(path: &PathBuf) -> Result<Arc<Model>> {
+    let model = Model::open(path).with_context(|| format!("loading {}", path.display()))?;
+    Ok(Arc::new(model))
+}
+
+fn tokenize(path: &PathBuf, text: &str, parse_special: bool, ids_only: bool) -> Result<()> {
+    // Only the tokenizer is needed, so skip model validation and accept any architecture.
+    let gguf = Gguf::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let tokenizer = magma::tokenizer::Tokenizer::from_gguf(&gguf)?;
+    let tokens = tokenizer.encode(text, true, parse_special);
+    if ids_only {
+        let ids: Vec<String> = tokens.iter().map(u32::to_string).collect();
+        println!("{}", ids.join(" "));
+        return Ok(());
+    }
+    for &t in &tokens {
+        println!("{t:>7}  {:?}", String::from_utf8_lossy(tokenizer.piece(t)));
+    }
+    println!("{} tokens", tokens.len());
+    Ok(())
+}
+
+fn run(args: RunArgs) -> Result<()> {
+    let model = open_model(&args.model)?;
+    let backend = make_backend(args.backend, &model, args.ctx)?;
+    let mut session = Session::new(backend);
+
+    let prompt = model.tokenizer.encode(&args.prompt, true, !args.no_special);
+    let params = GenerateParams {
+        max_tokens: args.max_tokens,
+        sampler: SamplerParams {
+            temperature: args.temp,
+            top_k: args.top_k,
+            top_p: args.top_p,
+            min_p: args.min_p,
+            repeat_penalty: args.repeat_penalty,
+            seed: args.seed,
+            ..SamplerParams::default()
+        },
+        stop: args.stop,
+    };
+
+    let mut stdout = std::io::stdout();
+    print!("{}", args.prompt);
+    stdout.flush().ok();
+    let out = session.generate(&model.tokenizer, &prompt, &params, |text| {
+        print!("{text}");
+        stdout.flush().ok();
+        true
+    })?;
+    println!();
+
+    let rate = |n: usize, d: std::time::Duration| n as f64 / d.as_secs_f64().max(1e-9);
+    eprintln!(
+        "[{}] prompt: {} tokens in {:.2?} ({:.1} tok/s) | generated: {} tokens in {:.2?} ({:.1} tok/s) | stop: {:?}",
+        session.backend().name(),
+        out.prompt_tokens,
+        out.prompt_time,
+        rate(out.prompt_tokens - out.cached_tokens, out.prompt_time),
+        out.tokens.len(),
+        out.generate_time,
+        rate(out.tokens.len(), out.generate_time),
+        out.stop_reason,
+    );
+    Ok(())
+}
+
+fn top(path: &PathBuf, prompt: &str, k: usize, ctx: usize, backend: BackendKind) -> Result<()> {
+    let model = open_model(path)?;
+    let mut session = Session::new(make_backend(backend, &model, ctx)?);
+    let tokens = model.tokenizer.encode(prompt, true, true);
+    let (logits, _) = session.prime(&tokens)?;
+
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let log_sum = logits.iter().map(|&l| ((l - max) as f64).exp()).sum::<f64>().ln();
+    let mut order: Vec<usize> = (0..logits.len()).collect();
+    order.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
+    for &id in order.iter().take(k) {
+        let logprob = (logits[id] - max) as f64 - log_sum;
+        println!(
+            "{id:>7}  logit {:>9.4}  p {:.6}  {:?}",
+            logits[id],
+            logprob.exp(),
+            String::from_utf8_lossy(model.tokenizer.piece(id as u32))
+        );
+    }
+    Ok(())
+}
+
+fn argmax(logits: &[f32]) -> usize {
+    (0..logits.len())
+        .max_by(|&a, &b| logits[a].total_cmp(&logits[b]).then(b.cmp(&a)))
+        .unwrap_or(0)
+}
+
+fn top_n(logits: &[f32], n: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..logits.len()).collect();
+    order.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
+    order.truncate(n);
+    order
+}
+
+/// Evaluate `tokens` in the largest batches the backend accepts; returns the final logits.
+fn eval_batched(backend: &mut dyn Backend, tokens: &[u32]) -> Result<Vec<f32>> {
+    let mut logits = Vec::new();
+    for chunk in tokens.chunks(backend.max_batch().max(1)) {
+        logits = backend.eval(chunk)?;
+    }
+    Ok(logits)
+}
+
+fn verify(path: &PathBuf, prompt: &str, steps: usize, tolerance: f32) -> Result<()> {
+    let model = open_model(path)?;
+    let n_ctx = 512;
+    let mut cpu = CpuBackend::new(model.clone(), n_ctx)?;
+    let mut gpu = VkBackend::new(model.clone(), n_ctx, &GpuOptions::from_env())?;
+    println!("device: {}", gpu.gpu().name());
+
+    let tokens = model.tokenizer.encode(prompt, true, true);
+    anyhow::ensure!(tokens.len() >= 2, "the prompt must be at least two tokens long");
+    anyhow::ensure!(tokens.len() + steps <= n_ctx, "prompt and steps exceed {n_ctx} tokens");
+
+    let mut worst = 0f32;
+    let mut failures = 0;
+    let mut check = |what: &str, cpu: &[f32], gpu: &[f32]| {
+        let max_diff = cpu
+            .iter()
+            .zip(gpu)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, |m, d| if d.is_nan() { f32::INFINITY } else { m.max(d) });
+        let same_top1 = argmax(cpu) == argmax(gpu);
+        let (tc, tg) = (top_n(cpu, 10), top_n(gpu, 10));
+        let overlap = tc.iter().filter(|t| tg.contains(t)).count();
+        let ok = max_diff <= tolerance && same_top1;
+        println!(
+            "  {what:<28} max |diff| {max_diff:>9.5}  top-1 {}  top-10 overlap {overlap}/10  {}",
+            if same_top1 { "same" } else { "DIFFERENT" },
+            if ok { "ok" } else { "FAIL" }
+        );
+        worst = worst.max(max_diff);
+        failures += usize::from(!ok);
+    };
+
+    // 1. The first half as one batch, then the rest token by token: exercises batched
+    //    evaluation, the KV cache across calls, and single-token decoding.
+    let split = tokens.len() / 2;
+    println!("prompt: {} tokens", tokens.len());
+    let (c, g) = (eval_batched(&mut cpu, &tokens[..split])?, eval_batched(&mut gpu, &tokens[..split])?);
+    check(&format!("batch of {split}"), &c, &g);
+    let mut last = Vec::new();
+    for (i, &t) in tokens[split..].iter().enumerate() {
+        let (c, g) = (cpu.eval(&[t])?, gpu.eval(&[t])?);
+        check(&format!("position {}", split + i), &c, &g);
+        last = c;
+    }
+
+    // 2. Greedy continuation chosen by the reference, fed to both.
+    for i in 0..steps {
+        let t = argmax(&last) as u32;
+        let (c, g) = (cpu.eval(&[t])?, gpu.eval(&[t])?);
+        check(
+            &format!("generated {i} {:?}", String::from_utf8_lossy(model.tokenizer.piece(t))),
+            &c,
+            &g,
+        );
+        last = c;
+    }
+
+    // 3. Rewind and re-evaluate the tail as a batch on the GPU: truncation plus a batch that
+    //    attends to cached positions must reproduce the same logits.
+    let keep = split;
+    gpu.truncate(keep);
+    let g = eval_batched(&mut gpu, &tokens[keep..])?;
+    cpu.truncate(keep);
+    let c = eval_batched(&mut cpu, &tokens[keep..])?;
+    check(&format!("rewind to {keep}, batch of {}", tokens.len() - keep), &c, &g);
+
+    let issues = gpu.gpu().validation_issues();
+    println!("worst difference: {worst:.5} (tolerance {tolerance}), validation messages: {issues}");
+    anyhow::ensure!(failures == 0, "{failures} comparison(s) failed");
+    anyhow::ensure!(issues == 0, "Vulkan validation reported {issues} problem(s)");
+    println!("OK");
+    Ok(())
+}
+
+fn bench(
+    path: &PathBuf,
+    prompt_tokens: usize,
+    gen_tokens: usize,
+    ctx: usize,
+    kind: BackendKind,
+    profile: bool,
+) -> Result<()> {
+    let model = open_model(path)?;
+    anyhow::ensure!(prompt_tokens >= 1, "the prompt needs at least one token");
+    anyhow::ensure!(prompt_tokens + gen_tokens <= ctx, "prompt and generated tokens exceed the context");
+
+    // The Vulkan backend is kept concrete so its profiler is reachable.
+    let mut vulkan = None;
+    let mut other = None;
+    match kind {
+        BackendKind::Vulkan => vulkan = Some(VkBackend::new(model.clone(), ctx, &GpuOptions::from_env())?),
+        _ => other = Some(make_backend(kind, &model, ctx)?),
+    }
+    anyhow::ensure!(!profile || vulkan.is_some(), "--profile needs the Vulkan backend");
+    let backend: &mut dyn Backend = match (&mut vulkan, &mut other) {
+        (Some(v), _) => v,
+        (_, Some(o)) => &mut **o,
+        _ => unreachable!("one backend was created"),
+    };
+
+    // A deterministic prompt of ordinary text tokens.
+    let text = "The history of computing is a story of abstraction layered upon abstraction. ";
+    let unit = model.tokenizer.encode(text, false, false);
+    let prompt: Vec<u32> = unit.iter().copied().cycle().take(prompt_tokens).collect();
+
+    // Warm-up: first submissions include one-time driver work.
+    backend.eval(&prompt[..1])?;
+    backend.truncate(0);
+
+    let start = std::time::Instant::now();
+    let mut logits = Vec::new();
+    for chunk in prompt.chunks(backend.max_batch()) {
+        logits = backend.eval(chunk)?;
+    }
+    let prompt_time = start.elapsed();
+
+    if profile {
+        vulkan.as_mut().expect("checked above").enable_profiling()?;
+    }
+    let backend: &mut dyn Backend = match (&mut vulkan, &mut other) {
+        (Some(v), _) => v,
+        (_, Some(o)) => &mut **o,
+        _ => unreachable!("one backend was created"),
+    };
+    let start = std::time::Instant::now();
+    for _ in 0..gen_tokens {
+        let t = argmax(&logits) as u32;
+        logits = backend.eval(&[t])?;
+    }
+    let gen_time = start.elapsed();
+
+    println!(
+        "{}: prompt {prompt_tokens} tokens in {prompt_time:.2?} = {:.1} tok/s | generation {gen_tokens} tokens in {gen_time:.2?} = {:.1} tok/s",
+        backend.name(),
+        prompt_tokens as f64 / prompt_time.as_secs_f64(),
+        gen_tokens as f64 / gen_time.as_secs_f64().max(1e-9),
+    );
+    if let Some(v) = vulkan.as_ref().filter(|_| profile) {
+        let rows = v.profile();
+        let total: f64 = rows.iter().map(|r| r.2).sum();
+        println!("GPU time per generated token: {:.2} ms (wall {:.2} ms)", total / gen_tokens.max(1) as f64, gen_time.as_secs_f64() * 1e3 / gen_tokens.max(1) as f64);
+        for (name, n, ms) in rows {
+            println!(
+                "  {name:<12} {:>5.1}%  {:>8.3} ms/token  {:>4} dispatches/token",
+                ms / total * 100.0,
+                ms / gen_tokens.max(1) as f64,
+                n / gen_tokens.max(1) as u64
+            );
+        }
+    }
+    Ok(())
+}

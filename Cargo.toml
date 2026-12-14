@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crates/magma", "crates/magma-cli", "crates/magma-server"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+memmap2 = "0.9"
+bytemuck = { version = "1", features = ["derive"] }
+half = "2"
+rayon = "1"
+clap = { version = "4", features = ["derive"] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+debug = 1

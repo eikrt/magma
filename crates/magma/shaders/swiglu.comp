@@ -1,0 +1,21 @@
+#version 460
+// act[tok, e] = silu(up[tok, e]) * up[tok, n + e]
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer Input { float up[]; };
+layout(set = 0, binding = 1) writeonly buffer Output { float act[]; };
+
+layout(push_constant) uniform Params {
+    uint n;
+} pc;
+
+void main() {
+    const uint e = gl_GlobalInvocationID.x;
+    if (e >= pc.n) {
+        return;
+    }
+    const uint tok = gl_GlobalInvocationID.y;
+    const float g = up[tok * 2u * pc.n + e];
+    const float u = up[tok * 2u * pc.n + pc.n + e];
+    act[tok * pc.n + e] = g / (1.0 + exp(-g)) * u;
+}

@@ -1,0 +1,15 @@
+//! magma: a GGUF runtime on Vulkan.
+
+pub mod backend;
+pub mod error;
+pub mod gguf;
+pub mod model;
+pub mod quant;
+pub mod sampler;
+pub mod session;
+pub mod template;
+pub mod tokenizer;
+
+pub use error::{Error, Result};
+pub use model::Model;
+pub use session::Session;

@@ -1,0 +1,51 @@
+#version 460
+// Copies `n_heads` heads per token from SRC to DST, optionally applying the rotary position
+// embedding. Rotation pairs are (j, j + n_rot/2), or (2j, 2j + 1) when `adjacent` is set;
+// dimensions >= n_rot are copied unchanged.
+// The table holds, per position and pair, (cos, sin) already multiplied by the model's
+// attention factor.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer Src { float src[]; };
+layout(set = 0, binding = 1) readonly buffer Table { float cs[]; };
+layout(set = 0, binding = 2) writeonly buffer Dst { float dst[]; };
+
+layout(push_constant) uniform Params {
+    uint src_off;
+    uint src_stride; // elements between tokens in SRC
+    uint dst_off;
+    uint dst_stride;
+    uint n_heads;
+    uint head_dim;
+    uint n_rot;      // 0: plain copy
+    uint pos0;       // position of token 0
+    uint adjacent;   // 1: pairs are neighbouring dimensions
+} pc;
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.n_heads * pc.head_dim) {
+        return;
+    }
+    const uint tok = gl_GlobalInvocationID.y;
+    const uint head = idx / pc.head_dim;
+    const uint e = idx % pc.head_dim;
+    const uint base = pc.src_off + tok * pc.src_stride + head * pc.head_dim;
+
+    float v;
+    if (e < pc.n_rot) {
+        const uint hr = pc.n_rot / 2u;
+        const bool adjacent = pc.adjacent != 0u;
+        const bool first = adjacent ? (e & 1u) == 0u : e < hr;
+        const uint j = adjacent ? e >> 1 : (first ? e : e - hr);
+        const uint t = ((pc.pos0 + tok) * hr + j) * 2u;
+        const float c = cs[t];
+        const float s = cs[t + 1u];
+        const float x0 = src[base + (adjacent ? 2u * j : j)];
+        const float x1 = src[base + (adjacent ? 2u * j + 1u : j + hr)];
+        v = first ? x0 * c - x1 * s : x0 * s + x1 * c;
+    } else {
+        v = src[base + e];
+    }
+    dst[pc.dst_off + tok * pc.dst_stride + idx] = v;
+}

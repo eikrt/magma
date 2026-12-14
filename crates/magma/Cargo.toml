@@ -1,0 +1,20 @@
+[package]
+name = "magma"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+memmap2.workspace = true
+bytemuck.workspace = true
+half.workspace = true
+rayon.workspace = true
+fancy-regex = "0.14"
+ash = "0.38"
+minijinja = { version = "2", features = ["loader"] }
+minijinja-contrib = { version = "2", features = ["pycompat"] }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+half.workspace = true

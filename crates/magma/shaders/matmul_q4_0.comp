@@ -1,0 +1,42 @@
+#version 460
+// Q4_0 weights, repacked per 32-element block as 5 words: [0] d (f32)  [1..5) 16 bytes of 4-bit codes
+#define BLOCK_WORDS 5u
+#define BLOCK_ELEMS 32u
+#define UNITS 1u
+#include "include/matmul.glsl"
+#include "include/kquant.glsl"
+
+// Byte j holds element j in its low nibble and element j + 16 in its high nibble. The value
+// is d * (q - 8.0), so sum(q*x) and sum(x) are accumulated separately.
+void unit_dot(inout float acc[NACC], const uint wb[ROWS], const uint xb[TOKS], uint u) {
+    float sq[NACC];
+    for (uint j = 0u; j < NACC; j++) {
+        sq[j] = 0.0;
+    }
+    float sx[TOKS];
+    for (uint t = 0u; t < TOKS; t++) {
+        sx[t] = 0.0;
+    }
+    for (uint k = 0u; k < 4u; k++) {
+        vec4 a[TOKS], b[TOKS];
+        for (uint t = 0u; t < TOKS; t++) {
+            a[t] = x[xb[t] + k];
+            b[t] = x[xb[t] + 4u + k];
+            sx[t] += dot(a[t] + b[t], vec4(1.0));
+        }
+        for (uint r = 0u; r < ROWS; r++) {
+            const uint q = w[wb[r] + 1u + k];
+            const vec4 lo = vec4(BYTES_FIELD(q, 0, 4));
+            const vec4 hi = vec4(BYTES_FIELD(q, 4, 4));
+            for (uint t = 0u; t < TOKS; t++) {
+                sq[r * TOKS + t] += dot(lo, a[t]) + dot(hi, b[t]);
+            }
+        }
+    }
+    for (uint r = 0u; r < ROWS; r++) {
+        const float d = uintBitsToFloat(w[wb[r]]);
+        for (uint t = 0u; t < TOKS; t++) {
+            acc[r * TOKS + t] += d * (sq[r * TOKS + t] - 8.0 * sx[t]);
+        }
+    }
+}

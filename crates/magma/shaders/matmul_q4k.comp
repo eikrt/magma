@@ -1,0 +1,56 @@
+#version 460
+// Q4_K weights, repacked per 256-element block as 37 words:
+//   [0] d (f32)  [1] dmin (f32)  [2..5) 12 scale bytes  [5..37) 128 bytes of 4-bit codes
+#define BLOCK_WORDS 37u
+#define BLOCK_ELEMS 256u
+#define UNITS 4u
+#include "include/matmul.glsl"
+#include "include/kquant.glsl"
+
+#define CODES 5u
+#define CODE_VECTORS \
+    const vec4 ql = vec4(BYTES_FIELD(q, 0, 4)); \
+    const vec4 qh = vec4(BYTES_FIELD(q, 4, 4));
+
+// Unit g is one group of 32 code bytes: two 32-element sub-blocks, low nibbles then high
+// nibbles. Per sub-block the value is d*scale*q - dmin*min, so sum(q*x) and sum(x) are
+// accumulated separately; sum(x) does not depend on the row.
+void unit_dot(inout float acc[NACC], const uint wb[ROWS], const uint xb[TOKS], uint g) {
+    float sq_lo[NACC], sq_hi[NACC];
+    for (uint j = 0u; j < NACC; j++) {
+        sq_lo[j] = 0.0;
+        sq_hi[j] = 0.0;
+    }
+    float sx_lo[TOKS], sx_hi[TOKS];
+    for (uint t = 0u; t < TOKS; t++) {
+        sx_lo[t] = 0.0;
+        sx_hi[t] = 0.0;
+    }
+    for (uint k = 0u; k < 8u; k++) {
+        vec4 a[TOKS], b[TOKS];
+        for (uint t = 0u; t < TOKS; t++) {
+            a[t] = x[xb[t] + g * 16u + k];
+            b[t] = x[xb[t] + g * 16u + 8u + k];
+            sx_lo[t] += dot(a[t], vec4(1.0));
+            sx_hi[t] += dot(b[t], vec4(1.0));
+        }
+        for (uint r = 0u; r < ROWS; r++) {
+            const uint q = w[wb[r] + CODES + g * 8u + k];
+            CODE_VECTORS
+            for (uint t = 0u; t < TOKS; t++) {
+                sq_lo[r * TOKS + t] += dot(ql, a[t]);
+                sq_hi[r * TOKS + t] += dot(qh, b[t]);
+            }
+        }
+    }
+    for (uint r = 0u; r < ROWS; r++) {
+        const float d = uintBitsToFloat(w[wb[r]]);
+        const float dmin = uintBitsToFloat(w[wb[r] + 1u]);
+        const vec2 lo = scale_min_k4(wb[r] + 2u, 2u * g);
+        const vec2 hi = scale_min_k4(wb[r] + 2u, 2u * g + 1u);
+        for (uint t = 0u; t < TOKS; t++) {
+            acc[r * TOKS + t] += d * (lo.x * sq_lo[r * TOKS + t] + hi.x * sq_hi[r * TOKS + t])
+                               - dmin * (lo.y * sx_lo[t] + hi.y * sx_hi[t]);
+        }
+    }
+}

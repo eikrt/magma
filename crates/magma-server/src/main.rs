@@ -1,0 +1,93 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use clap::Parser;
+use magma::Model;
+use magma::backend::Backend;
+use magma::backend::cpu::CpuBackend;
+use magma::backend::vk::{GpuOptions, VkBackend};
+use magma::template::ChatTemplate;
+use magma_server::engine::Engine;
+use magma_server::{AppState, router};
+
+/// OpenAI-compatible server for a GGUF model.
+#[derive(Parser)]
+#[command(name = "magma-server", version)]
+struct Args {
+    /// Path to a .gguf file (the first shard of a split set).
+    #[arg(short, long)]
+    model: PathBuf,
+    /// Address to listen on. The default only accepts local connections; there is no
+    /// authentication, so think before exposing it.
+    #[arg(long, default_value = "127.0.0.1")]
+    host: std::net::IpAddr,
+    #[arg(short, long, default_value_t = 8080)]
+    port: u16,
+    /// Context size in tokens.
+    #[arg(short, long, default_value_t = 4096)]
+    ctx: usize,
+    #[arg(long, value_enum, default_value_t = BackendKind::Vulkan)]
+    backend: BackendKind,
+    /// Model name reported by the API (defaults to the file name without extension).
+    #[arg(long)]
+    alias: Option<String>,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum BackendKind {
+    Vulkan,
+    /// Reference implementation; slow.
+    Cpu,
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+
+    let model = Arc::new(Model::open(&args.model).with_context(|| format!("loading {}", args.model.display()))?);
+    let backend: Box<dyn Backend> = match args.backend {
+        BackendKind::Cpu => Box::new(CpuBackend::new(model.clone(), args.ctx)?),
+        BackendKind::Vulkan => {
+            let backend = VkBackend::new(model.clone(), args.ctx, &GpuOptions::from_env())?;
+            eprintln!(
+                "{}: {:.2} GiB of video memory in use",
+                backend.gpu().name(),
+                backend.device_bytes() as f64 / (1u64 << 30) as f64
+            );
+            Box::new(backend)
+        }
+    };
+    let n_ctx = backend.n_ctx();
+    let template = ChatTemplate::from_tokenizer(&model.tokenizer)?;
+    if template.is_none() {
+        eprintln!("warning: the model has no chat template; /v1/chat/completions is unavailable");
+    }
+    let model_id = args.alias.unwrap_or_else(|| {
+        args.model
+            .file_stem()
+            .map_or_else(|| model.config.name.clone(), |s| s.to_string_lossy().into_owned())
+    });
+    let engine = Engine::new(model.tokenizer.clone(), backend).context("starting the worker thread")?;
+    let state = Arc::new(AppState::new(engine, model.tokenizer.clone(), template, model_id.clone()));
+
+    let addr = SocketAddr::new(args.host, args.port);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .context("starting the async runtime")?;
+    runtime.block_on(async move {
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("listening on {addr}"))?;
+        eprintln!("serving `{model_id}` (context {n_ctx}) at http://{addr}/v1");
+        axum::serve(listener, router(state))
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
+                eprintln!("shutting down");
+            })
+            .await
+            .context("serving")
+    })
+}

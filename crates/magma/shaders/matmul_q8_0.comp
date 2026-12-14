@@ -1,0 +1,33 @@
+#version 460
+// Q8_0 weights, repacked per 32-element block as 9 words: [0] d (f32)  [1..9) 32 signed bytes
+#define BLOCK_WORDS 9u
+#define BLOCK_ELEMS 32u
+#define UNITS 1u
+#include "include/matmul.glsl"
+
+void unit_dot(inout float acc[NACC], const uint wb[ROWS], const uint xb[TOKS], uint u) {
+    float sq[NACC];
+    for (uint j = 0u; j < NACC; j++) {
+        sq[j] = 0.0;
+    }
+    for (uint k = 0u; k < 8u; k++) {
+        vec4 a[TOKS];
+        for (uint t = 0u; t < TOKS; t++) {
+            a[t] = x[xb[t] + k];
+        }
+        for (uint r = 0u; r < ROWS; r++) {
+            const int q = int(w[wb[r] + 1u + k]);
+            const vec4 v = vec4(bitfieldExtract(q, 0, 8), bitfieldExtract(q, 8, 8),
+                                bitfieldExtract(q, 16, 8), bitfieldExtract(q, 24, 8));
+            for (uint t = 0u; t < TOKS; t++) {
+                sq[r * TOKS + t] += dot(v, a[t]);
+            }
+        }
+    }
+    for (uint r = 0u; r < ROWS; r++) {
+        const float d = uintBitsToFloat(w[wb[r]]);
+        for (uint t = 0u; t < TOKS; t++) {
+            acc[r * TOKS + t] += d * sq[r * TOKS + t];
+        }
+    }
+}

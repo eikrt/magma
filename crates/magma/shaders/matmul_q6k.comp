@@ -1,0 +1,73 @@
+#version 460
+// Q6_K weights, repacked per 256-element block as 53 words:
+//   [0] d (f32)  [1..5) 16 signed scale bytes  [5..21) 64 bytes of high 2-bit codes
+//   [21..53) 128 bytes of low 4-bit codes
+#define BLOCK_WORDS 53u
+#define BLOCK_ELEMS 256u
+#define UNITS 4u
+#include "include/matmul.glsl"
+#include "include/kquant.glsl"
+
+// Signed scale byte `i` (0..16) of the block at `wb`.
+float scale_at(uint wb, uint i) {
+    return float(bitfieldExtract(int(w[wb + 1u + (i >> 2)]), int(i & 3u) * 8, 8));
+}
+
+// 6-bit codes: low 4 bits from `lo` at bit `lo_off` of each byte, high 2 bits from `hi` at
+// bit `hi_off` of each byte, biased by 32.
+#define CODES6(lo, lo_off, hi, hi_off) \
+    vec4(ivec4(BYTES_FIELD(lo, lo_off, 4) | (BYTES_FIELD(hi, hi_off, 2) << 4)) - 32)
+
+// A block is two halves of 128 elements, each made of four 32-element quarters; every scale
+// covers 16 elements. Unit u = half * 2 + is handles the is-th 16 elements of all four
+// quarters of a half (64 elements), which share their code words.
+void unit_dot(inout float acc[NACC], const uint wb[ROWS], const uint xb[TOKS], uint u) {
+    const uint hf = u >> 1;
+    const uint is = u & 1u;
+    const uint ql = 21u + hf * 16u; // 64 bytes: 16 words
+    const uint qh = 5u + hf * 8u;   // 32 bytes: 8 words
+    const uint xo = hf * 32u;       // 128 elements: 32 vec4
+
+    float s1[NACC], s2[NACC], s3[NACC], s4[NACC];
+    for (uint j = 0u; j < NACC; j++) {
+        s1[j] = 0.0;
+        s2[j] = 0.0;
+        s3[j] = 0.0;
+        s4[j] = 0.0;
+    }
+    for (uint m = 0u; m < 4u; m++) {
+        const uint l4 = is * 4u + m; // word within the quarter
+        vec4 x1[TOKS], x2[TOKS], x3[TOKS], x4[TOKS];
+        for (uint t = 0u; t < TOKS; t++) {
+            x1[t] = x[xb[t] + xo + l4];
+            x2[t] = x[xb[t] + xo + 8u + l4];
+            x3[t] = x[xb[t] + xo + 16u + l4];
+            x4[t] = x[xb[t] + xo + 24u + l4];
+        }
+        for (uint r = 0u; r < ROWS; r++) {
+            const uint a = w[wb[r] + ql + l4];
+            const uint b = w[wb[r] + ql + 8u + l4];
+            const uint h = w[wb[r] + qh + l4];
+            const vec4 q1 = CODES6(a, 0, h, 0);
+            const vec4 q2 = CODES6(b, 0, h, 2);
+            const vec4 q3 = CODES6(a, 4, h, 4);
+            const vec4 q4 = CODES6(b, 4, h, 6);
+            for (uint t = 0u; t < TOKS; t++) {
+                s1[r * TOKS + t] += dot(q1, x1[t]);
+                s2[r * TOKS + t] += dot(q2, x2[t]);
+                s3[r * TOKS + t] += dot(q3, x3[t]);
+                s4[r * TOKS + t] += dot(q4, x4[t]);
+            }
+        }
+    }
+    const uint sc = hf * 8u + is;
+    for (uint r = 0u; r < ROWS; r++) {
+        const float d = uintBitsToFloat(w[wb[r]]);
+        const vec4 scales = d * vec4(scale_at(wb[r], sc), scale_at(wb[r], sc + 2u),
+                                     scale_at(wb[r], sc + 4u), scale_at(wb[r], sc + 6u));
+        for (uint t = 0u; t < TOKS; t++) {
+            const uint j = r * TOKS + t;
+            acc[j] += dot(scales, vec4(s1[j], s2[j], s3[j], s4[j]));
+        }
+    }
+}

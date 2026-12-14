@@ -1,0 +1,22 @@
+#version 460
+// Single-float weights in blocks of 32 elements.
+#define BLOCK_WORDS 32u
+#define BLOCK_ELEMS 32u
+#define UNITS 1u
+#include "include/matmul.glsl"
+
+void unit_dot(inout float acc[NACC], const uint wb[ROWS], const uint xb[TOKS], uint u) {
+    for (uint k = 0u; k < 8u; k++) {
+        vec4 a[TOKS];
+        for (uint t = 0u; t < TOKS; t++) {
+            a[t] = x[xb[t] + k];
+        }
+        for (uint r = 0u; r < ROWS; r++) {
+            const uint o = wb[r] + 4u * k;
+            const vec4 v = uintBitsToFloat(uvec4(w[o], w[o + 1u], w[o + 2u], w[o + 3u]));
+            for (uint t = 0u; t < TOKS; t++) {
+                acc[r * TOKS + t] += dot(v, a[t]);
+            }
+        }
+    }
+}

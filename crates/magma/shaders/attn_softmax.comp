@@ -1,0 +1,62 @@
+#version 460
+// In-place softmax over the scores of one (token, head): one workgroup each. Every invocation
+// owns the positions congruent to its index, so no invocation reads another's buffer writes.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) buffer Scores { float s[]; };
+
+layout(push_constant) uniform Params {
+    uint n_head;
+    uint n_past;
+    uint s_stride;
+} pc;
+
+shared float red[64];
+shared float agg;
+
+void main() {
+    const uint i = gl_LocalInvocationID.x;
+    const uint head = gl_WorkGroupID.x;
+    const uint tok = gl_WorkGroupID.y;
+    const uint n_vis = pc.n_past + tok + 1u;
+    const uint sb = (tok * pc.n_head + head) * pc.s_stride;
+
+    float m = -3.0e38;
+    for (uint p = i; p < n_vis; p += 64u) {
+        m = max(m, s[sb + p]);
+    }
+    red[i] = m;
+    barrier();
+    if (i == 0u) {
+        float mx = -3.0e38;
+        for (uint k = 0u; k < 64u; k++) {
+            mx = max(mx, red[k]);
+        }
+        agg = mx;
+    }
+    barrier();
+
+    const float mx = agg;
+    float part = 0.0;
+    for (uint p = i; p < n_vis; p += 64u) {
+        const float e = exp(s[sb + p] - mx);
+        s[sb + p] = e;
+        part += e;
+    }
+    barrier(); // everyone has read `agg` before it is overwritten below
+    red[i] = part;
+    barrier();
+    if (i == 0u) {
+        float sum = 0.0;
+        for (uint k = 0u; k < 64u; k++) {
+            sum += red[k];
+        }
+        agg = 1.0 / sum;
+    }
+    barrier();
+
+    const float inv = agg;
+    for (uint p = i; p < n_vis; p += 64u) {
+        s[sb + p] *= inv;
+    }
+}

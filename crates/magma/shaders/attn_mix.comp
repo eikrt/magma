@@ -1,0 +1,57 @@
+#version 460
+// Attention output: O[tok, head] = sum over visible positions p of S[tok, head, p] * V[p, kv head].
+// One workgroup per (16 output dimensions of a head, token); its invocations split the
+// positions between them. head_dim is a multiple of 16.
+layout(local_size_x = 64) in;
+
+#define CHUNK 4u // vec4s (16 dimensions) per workgroup
+
+layout(set = 0, binding = 0) readonly buffer Scores { float s[]; };
+layout(set = 0, binding = 1) readonly buffer Values { vec4 v[]; };
+layout(set = 0, binding = 2) writeonly buffer Output { vec4 o[]; };
+
+layout(push_constant) uniform Params {
+    uint n_head;
+    uint n_head_kv;
+    uint head_dim;
+    uint n_past;
+    uint s_stride;
+} pc;
+
+shared vec4 part[64u * CHUNK];
+
+void main() {
+    const uint i = gl_LocalInvocationID.x;
+    const uint n4 = pc.head_dim / 4u;
+    const uint chunks = n4 / CHUNK;
+    const uint head = gl_WorkGroupID.x / chunks;
+    const uint c = gl_WorkGroupID.x % chunks;
+    const uint tok = gl_WorkGroupID.y;
+    const uint n_vis = pc.n_past + tok + 1u;
+    const uint sb = (tok * pc.n_head + head) * pc.s_stride;
+    const uint kv4 = pc.n_head_kv * n4;
+    const uint vb = (head / (pc.n_head / pc.n_head_kv)) * n4 + c * CHUNK;
+
+    vec4 acc[CHUNK];
+    for (uint j = 0u; j < CHUNK; j++) {
+        acc[j] = vec4(0.0);
+    }
+    for (uint p = i; p < n_vis; p += 64u) {
+        const float wgt = s[sb + p];
+        for (uint j = 0u; j < CHUNK; j++) {
+            acc[j] += wgt * v[p * kv4 + vb + j];
+        }
+    }
+    for (uint j = 0u; j < CHUNK; j++) {
+        part[i * CHUNK + j] = acc[j];
+    }
+    barrier();
+
+    if (i < CHUNK) {
+        vec4 sum = vec4(0.0);
+        for (uint k = 0u; k < 64u; k++) {
+            sum += part[k * CHUNK + i];
+        }
+        o[(tok * pc.n_head + head) * n4 + c * CHUNK + i] = sum;
+    }
+}

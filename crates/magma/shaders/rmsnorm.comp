@@ -1,0 +1,47 @@
+#version 460
+// y = x / sqrt(mean(x^2) + eps) * weight, one workgroup per token row.
+// Rows are read four elements at a time: widths and offsets are multiples of four.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer Input { vec4 x[]; };
+layout(set = 0, binding = 1) readonly buffer Weight { vec4 wt[]; };
+layout(set = 0, binding = 2) writeonly buffer Output { vec4 y[]; };
+
+layout(push_constant) uniform Params {
+    uint n;      // row width in elements
+    uint x_off;  // in elements
+    uint y_off;
+    float eps;
+} pc;
+
+shared float partial[64];
+shared float scale;
+
+void main() {
+    const uint i = gl_LocalInvocationID.x;
+    const uint n4 = pc.n / 4u;
+    const uint xb = (pc.x_off + gl_WorkGroupID.x * pc.n) / 4u;
+    const uint yb = (pc.y_off + gl_WorkGroupID.x * pc.n) / 4u;
+
+    vec4 s = vec4(0.0);
+    for (uint e = i; e < n4; e += 64u) {
+        const vec4 v = x[xb + e];
+        s += v * v;
+    }
+    partial[i] = dot(s, vec4(1.0));
+    barrier();
+
+    if (i == 0u) {
+        float total = 0.0;
+        for (uint k = 0u; k < 64u; k++) {
+            total += partial[k];
+        }
+        scale = 1.0 / sqrt(total / float(pc.n) + pc.eps);
+    }
+    barrier();
+
+    const float sc = scale;
+    for (uint e = i; e < n4; e += 64u) {
+        y[yb + e] = x[xb + e] * sc * wt[e];
+    }
+}

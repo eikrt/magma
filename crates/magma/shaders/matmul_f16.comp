@@ -1,0 +1,21 @@
+#version 460
+// Half-float weights, two per word, in blocks of 32 elements.
+#define BLOCK_WORDS 16u
+#define BLOCK_ELEMS 32u
+#define UNITS 1u
+#include "include/matmul.glsl"
+
+void unit_dot(inout float acc[NACC], const uint wb[ROWS], const uint xb[TOKS], uint u) {
+    for (uint k = 0u; k < 8u; k++) {
+        vec4 a[TOKS];
+        for (uint t = 0u; t < TOKS; t++) {
+            a[t] = x[xb[t] + k];
+        }
+        for (uint r = 0u; r < ROWS; r++) {
+            const vec4 v = vec4(unpackHalf2x16(w[wb[r] + 2u * k]), unpackHalf2x16(w[wb[r] + 2u * k + 1u]));
+            for (uint t = 0u; t < TOKS; t++) {
+                acc[r * TOKS + t] += dot(v, a[t]);
+            }
+        }
+    }
+}

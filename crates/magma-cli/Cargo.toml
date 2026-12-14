@@ -1,0 +1,14 @@
+[package]
+name = "magma-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "magma"
+path = "src/main.rs"
+
+[dependencies]
+magma = { path = "../magma" }
+anyhow.workspace = true
+clap.workspace = true

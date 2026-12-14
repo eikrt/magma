@@ -1,0 +1,35 @@
+#version 460
+// Attention scores: S[tok, head, p] = dot(Q[tok, head], K[p, head / group]) * scale for every
+// cached position p the token may attend to (p <= n_past + tok).
+// Heads are read four elements at a time: head_dim is a multiple of four.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer Query { vec4 q[]; };
+layout(set = 0, binding = 1) readonly buffer Keys { vec4 k[]; };
+layout(set = 0, binding = 2) writeonly buffer Scores { float s[]; };
+
+layout(push_constant) uniform Params {
+    uint n_head;
+    uint n_head_kv;
+    uint head_dim;
+    uint n_past;
+    uint s_stride; // positions reserved per (token, head) in S
+    float scale;
+} pc;
+
+void main() {
+    const uint p = gl_GlobalInvocationID.x;
+    const uint head = gl_GlobalInvocationID.y;
+    const uint tok = gl_GlobalInvocationID.z;
+    if (p > pc.n_past + tok) {
+        return;
+    }
+    const uint n4 = pc.head_dim / 4u;
+    const uint qb = (tok * pc.n_head + head) * n4;
+    const uint kb = (p * pc.n_head_kv + head / (pc.n_head / pc.n_head_kv)) * n4;
+    vec4 acc = vec4(0.0);
+    for (uint e = 0u; e < n4; e++) {
+        acc += q[qb + e] * k[kb + e];
+    }
+    s[(tok * pc.n_head + head) * pc.s_stride + p] = dot(acc, vec4(1.0)) * pc.scale;
+}
