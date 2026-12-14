@@ -4,28 +4,108 @@ pub mod ops;
 
 use std::sync::Arc;
 
+use rayon::prelude::*;
+
 use crate::backend::{Backend, check_eval_args};
-use crate::error::Result;
-use crate::model::Model;
+use crate::error::{Error, Result};
+use crate::gguf::TensorInfo;
+use crate::model::{
+    AttnTensors, DeltaConfig, DeltaTensors, Ffn, HyperMix, IndexerTensors, LayerTensors, Mixer, Model, MoeTensors,
+    PleConfig, PleTensors, Pre, RopeKind,
+};
+use crate::quant;
 use crate::tokenizer::TokenId;
 
 use ops::Rope;
 
+/// Snapshots of the recurrent state kept for [`Backend::truncate`].
+const MAX_CHECKPOINTS: usize = 3;
+
+/// Decoded small tensors of a [`Pre`].
+struct PreWeights {
+    norm: Vec<f32>,
+}
+
+/// Scores blocks of earlier positions so attention can skip most of them.
+struct Indexer {
+    q_norm: Vec<f32>,
+    k_norm: Vec<f32>,
+    /// `[n_ctx, head_dim]`, unnormalised and unrotated.
+    keys: Vec<f32>,
+    /// `[n_ctx / block, head_dim]`: the mean key of each complete block, normalised and
+    /// rotated to the block's first position.
+    pooled: Vec<f32>,
+}
+
+enum MixerState {
+    Attention {
+        q_norm: Option<Vec<f32>>,
+        k_norm: Option<Vec<f32>>,
+        /// `[n_ctx, kv_dim]`
+        k: Vec<f32>,
+        v: Vec<f32>,
+        indexer: Option<Indexer>,
+    },
+    Delta {
+        conv: Vec<f32>,
+        dt_bias: Vec<f32>,
+        a: Vec<f32>,
+        norm: Vec<f32>,
+    },
+}
+
+struct PleWeights {
+    norm_key: Vec<f32>,
+    norm_query: Vec<f32>,
+    norm_conv: Vec<f32>,
+    conv: Vec<f32>,
+}
+
 struct Layer {
-    attn_norm: Vec<f32>,
-    ffn_norm: Vec<f32>,
-    /// `[n_ctx, kv_dim]`
-    k: Vec<f32>,
-    v: Vec<f32>,
+    ple: Option<PleWeights>,
+    attn_pre: PreWeights,
+    mixer: MixerState,
+    ffn_pre: PreWeights,
+    /// Gate direction of the shared expert.
+    shared_gate: Option<Vec<f32>>,
+}
+
+/// State of one layer that depends on every token seen so far and cannot be cut back to an
+/// earlier position (unlike the key/value caches). Empty where a layer has none.
+#[derive(Clone, Default)]
+struct Recurrent {
+    /// Inputs still inside the mixer's convolution window.
+    conv: Vec<f32>,
+    /// Memory matrices of the delta rule, `[n_v_heads, head_dim, head_dim]`.
+    memory: Vec<f32>,
+    /// Inputs still inside the n-gram embedding convolution window.
+    ple_conv: Vec<f32>,
 }
 
 pub struct CpuBackend {
     model: Arc<Model>,
     layers: Vec<Layer>,
-    output_norm: Vec<f32>,
+    output_pre: PreWeights,
     rope: Rope,
+    /// Rotation of the sparse-attention scoring keys and queries.
+    index_rope: Option<Rope>,
+    recurrent: Vec<Recurrent>,
+    /// `(n_past, state)` at earlier points, oldest first.
+    checkpoints: Vec<(usize, Vec<Recurrent>)>,
+    /// The cached tokens, for n-gram embeddings.
+    tokens: Vec<TokenId>,
     n_ctx: usize,
     n_past: usize,
+}
+
+fn pre_weights(model: &Model, pre: &Pre) -> Result<PreWeights> {
+    let norm = match pre {
+        Pre::Norm(t) => t,
+        Pre::Hyper(h) => &h.norm,
+    };
+    Ok(PreWeights {
+        norm: model.tensor_f32(norm)?,
+    })
 }
 
 impl CpuBackend {
@@ -33,13 +113,65 @@ impl CpuBackend {
         let c = &model.config;
         let n_ctx = n_ctx.clamp(1, c.n_ctx_train);
         let mut layers = Vec::with_capacity(c.n_layer);
+        let mut recurrent = Vec::with_capacity(c.n_layer);
         for l in &model.tensors.layers {
+            let mut rec = Recurrent::default();
+            let mixer = match &l.mixer {
+                Mixer::Attention(a) => {
+                    let norm = |t: &Option<TensorInfo>| t.as_ref().map(|t| model.tensor_f32(t)).transpose();
+                    let indexer = match (&a.indexer, &c.sparse) {
+                        (Some(i), Some(sp)) => Some(Indexer {
+                            q_norm: model.tensor_f32(&i.q_norm)?,
+                            k_norm: model.tensor_f32(&i.k_norm)?,
+                            keys: vec![0.0; n_ctx * sp.head_dim],
+                            pooled: vec![0.0; (n_ctx / i.block) * sp.head_dim],
+                        }),
+                        _ => None,
+                    };
+                    MixerState::Attention {
+                        q_norm: norm(&a.q_norm)?,
+                        k_norm: norm(&a.k_norm)?,
+                        k: vec![0.0; n_ctx * c.kv_dim()],
+                        v: vec![0.0; n_ctx * c.kv_dim()],
+                        indexer,
+                    }
+                }
+                Mixer::Delta(d) => {
+                    let dc = delta_config(&model)?;
+                    rec.conv = vec![0.0; (dc.conv_kernel - 1) * dc.conv_dim()];
+                    rec.memory = vec![0.0; dc.state_len()];
+                    MixerState::Delta {
+                        conv: model.tensor_f32(&d.conv)?,
+                        dt_bias: model.tensor_f32(&d.dt_bias)?,
+                        a: model.tensor_f32(&d.a)?,
+                        norm: model.tensor_f32(&d.norm)?,
+                    }
+                }
+            };
+            let ple = match (&l.ple, &c.ple) {
+                (Some(p), Some(pc)) => {
+                    rec.ple_conv = vec![0.0; pc.conv_history() * c.residual_dim()];
+                    Some(PleWeights {
+                        norm_key: model.tensor_f32(&p.norm_key)?,
+                        norm_query: model.tensor_f32(&p.norm_query)?,
+                        norm_conv: model.tensor_f32(&p.norm_conv)?,
+                        conv: model.tensor_f32(&p.conv)?,
+                    })
+                }
+                _ => None,
+            };
+            let shared_gate = match &l.ffn {
+                Ffn::Moe(MoeTensors { shared: Some(s), .. }) => Some(model.tensor_f32(&s.gate_inp)?),
+                _ => None,
+            };
             layers.push(Layer {
-                attn_norm: model.tensor_f32(&l.attn_norm)?,
-                ffn_norm: model.tensor_f32(&l.ffn_norm)?,
-                k: vec![0.0; n_ctx * c.kv_dim()],
-                v: vec![0.0; n_ctx * c.kv_dim()],
+                ple,
+                attn_pre: pre_weights(&model, &l.attn_pre)?,
+                mixer,
+                ffn_pre: pre_weights(&model, &l.ffn_pre)?,
+                shared_gate,
             });
+            recurrent.push(rec);
         }
         let rope = Rope::new(
             c.rope.kind,
@@ -49,16 +181,466 @@ impl CpuBackend {
             c.rope.attn_factor,
             &model.rope_factors(n_ctx)?,
         );
-        let output_norm = model.tensor_f32(&model.tensors.output_norm)?;
+        // Scoring keys rotate like attention keys, but always in the split-half pairing and
+        // without the model's frequency factors.
+        let index_rope = match &c.sparse {
+            Some(sp) if c.rope.n_rot <= sp.head_dim => Some(Rope::new(
+                RopeKind::Neox,
+                sp.head_dim,
+                c.rope.n_rot,
+                c.rope.freq_base,
+                1.0,
+                &vec![1.0; c.rope.n_rot / 2],
+            )),
+            Some(_) => return Err(Error::Unsupported("sparse attention keys narrower than the rotation".into())),
+            None => None,
+        };
+        let output_pre = pre_weights(&model, &model.tensors.output_pre)?;
         Ok(Self {
             model,
             layers,
-            output_norm,
+            output_pre,
             rope,
+            index_rope,
+            recurrent,
+            checkpoints: Vec::new(),
+            tokens: Vec::new(),
             n_ctx,
             n_past: 0,
         })
     }
+}
+
+fn delta_config(model: &Model) -> Result<&DeltaConfig> {
+    model
+        .config
+        .delta
+        .as_ref()
+        .ok_or_else(|| Error::InvalidModel("a recurrent layer without its parameters".into()))
+}
+
+/// Turn the residual `x` (`[n, residual_dim]`) into the block input (`[n, n_embd]`). With
+/// several streams, also returns the weight of each stream for writing the block output
+/// back (`[n, n_streams]`, before the sigmoid).
+fn read_residual(model: &Model, pre: &Pre, w: &PreWeights, x: &[f32], n: usize) -> Result<(Vec<f32>, Option<Vec<f32>>)> {
+    let c = &model.config;
+    let mix: &HyperMix = match pre {
+        Pre::Norm(_) => return Ok((ops::rms_norm(x, &w.norm, c.norm_eps), None)),
+        Pre::Hyper(mix) => mix,
+    };
+    let (n_embd, n_streams) = (c.n_embd, c.n_streams());
+    let share = 1.0 / n_streams as f32;
+    // Each stream is normalised on its own.
+    let xn = ops::rms_norm_groups(x, &w.norm, n_embd, c.norm_eps);
+
+    // A low-rank bottleneck over all streams decides how much of each element is read...
+    let rank = mix.low_rank();
+    let width = rank + mix.n_inject;
+    let low = ops::linear_parts(model, &mix.down_parts(), width, &xn, n)?;
+    let mut hidden = Vec::with_capacity(n * rank);
+    let mut inject = Vec::with_capacity(n * mix.n_inject);
+    for row in low.chunks_exact(width) {
+        hidden.extend(row[..rank].iter().map(|&v| ops::silu(v * share)));
+        // ... and, from the same projection, how much each stream takes of the output.
+        inject.extend(row[rank..].iter().map(|&v| v * share));
+    }
+    let gate = ops::linear_layer(model, &mix.up, &hidden, n)?;
+
+    // The block input is the mean of the gated streams.
+    let mut mixed = vec![0f32; n * n_embd];
+    for ((out, xn), gate) in mixed
+        .chunks_exact_mut(n_embd)
+        .zip(xn.chunks_exact(n_streams * n_embd))
+        .zip(gate.chunks_exact(n_streams * n_embd))
+    {
+        for (xs, gs) in xn.chunks_exact(n_embd).zip(gate.chunks_exact(n_embd)) {
+            for ((o, &x), &g) in out.iter_mut().zip(xs).zip(gs) {
+                *o += x * ops::sigmoid(g) * share;
+            }
+        }
+    }
+    Ok((mixed, (mix.n_inject > 0).then_some(inject)))
+}
+
+/// Add a block's output (`[n, n_embd]`) to the residual: plainly, or to each stream with its
+/// own weight, `2 * sigmoid(inject)`, which is one for a zero injection.
+fn write_residual(x: &mut [f32], block: &[f32], inject: Option<&[f32]>, n_embd: usize) {
+    let Some(inject) = inject else {
+        ops::add_assign(x, block);
+        return;
+    };
+    let n_streams = x.len() / block.len();
+    for ((xt, bt), it) in x
+        .chunks_exact_mut(n_streams * n_embd)
+        .zip(block.chunks_exact(n_embd))
+        .zip(inject.chunks_exact(n_streams))
+    {
+        for (xs, &i) in xt.chunks_exact_mut(n_embd).zip(it) {
+            let w = 2.0 * ops::sigmoid(i);
+            for (x, &b) in xs.iter_mut().zip(bt) {
+                *x += b * w;
+            }
+        }
+    }
+}
+
+/// The positions each of `n` new tokens attends to when its layer skips blocks of earlier
+/// positions: the best-scoring complete blocks within the budget, and the tokens of its
+/// own, still incomplete block. An empty list stands for every position so far.
+#[allow(clippy::too_many_arguments)]
+fn select_positions(
+    model: &Model,
+    t: &IndexerTensors,
+    ix: &mut Indexer,
+    rope: &Rope,
+    h: &[f32],
+    n_past: usize,
+    n: usize,
+) -> Result<Vec<Vec<u32>>> {
+    let c = &model.config;
+    let sp = c.sparse.as_ref().expect("an indexer implies sparse attention parameters");
+    let (dim, block) = (sp.head_dim, t.block);
+    let budget = sp.top_k / block;
+
+    // Remember the scoring key of every new position, and pool the blocks they complete.
+    let keys = ops::linear_layer(model, &t.k_proj, h, n)?;
+    ix.keys[n_past * dim..(n_past + n) * dim].copy_from_slice(&keys);
+    for b in n_past / block..(n_past + n) / block {
+        let mut mean = vec![0f32; dim];
+        for member in ix.keys[b * block * dim..(b + 1) * block * dim].chunks_exact(dim) {
+            ops::add_assign(&mut mean, member);
+        }
+        mean.iter_mut().for_each(|v| *v /= block as f32);
+        let mut pooled = ops::rms_norm(&mean, &ix.k_norm, c.norm_eps);
+        rope.apply(&mut pooled, 1, b * block);
+        ix.pooled[b * dim..(b + 1) * dim].copy_from_slice(&pooled);
+    }
+
+    if (n_past + n) / block <= budget {
+        return Ok(vec![Vec::new(); n]);
+    }
+    let q = ops::linear_layer(model, &t.q_proj, h, n)?;
+    let mut q = ops::rms_norm(&q, &ix.q_norm, c.norm_eps);
+    rope.apply(&mut q, sp.n_head, n_past);
+    let scale = 1.0 / (dim as f32).sqrt();
+    let pooled = &ix.pooled;
+    Ok(q
+        .par_chunks_exact(sp.n_head * dim)
+        .enumerate()
+        .map(|(i, q)| {
+            let pos = n_past + i;
+            // A block is visible once its last member is.
+            let n_blocks = (pos + 1) / block;
+            if n_blocks <= budget {
+                return Vec::new();
+            }
+            // A block's score is the sum of what each scoring head finds relevant in it.
+            let mut scored: Vec<(f32, u32)> = (0..n_blocks)
+                .map(|b| {
+                    let key = &pooled[b * dim..(b + 1) * dim];
+                    let score: f32 = q.chunks_exact(dim).map(|qh| ops::dot(qh, key).max(0.0)).sum();
+                    (score * scale, b as u32)
+                })
+                .collect();
+            scored.select_nth_unstable_by(budget - 1, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            let mut blocks: Vec<u32> = scored[..budget].iter().map(|&(_, b)| b).collect();
+            blocks.sort_unstable();
+            let block = block as u32;
+            let mut seen: Vec<u32> = blocks.iter().flat_map(|&b| b * block..(b + 1) * block).collect();
+            seen.extend(n_blocks as u32 * block..=pos as u32);
+            seen
+        })
+        .collect())
+}
+
+/// Softmax attention over the cached keys and values of earlier positions.
+#[allow(clippy::too_many_arguments)]
+fn attention_mixer(
+    model: &Model,
+    t: &AttnTensors,
+    state: &mut MixerState,
+    rope: &Rope,
+    index_rope: Option<&Rope>,
+    h: &[f32],
+    n_past: usize,
+    n: usize,
+) -> Result<Vec<f32>> {
+    let MixerState::Attention {
+        q_norm,
+        k_norm,
+        k,
+        v,
+        indexer,
+    } = state
+    else {
+        unreachable!("layer state matches the layer's tensors");
+    };
+    let c = &model.config;
+    let (q_dim, kv_dim, head_dim) = (c.q_dim(), c.kv_dim(), c.head_dim);
+    let q_width = if t.gated { 2 * q_dim } else { q_dim };
+
+    let visible = match (&t.indexer, indexer, index_rope) {
+        (Some(it), Some(ix), Some(rope)) => Some(select_positions(model, it, ix, rope, h, n_past, n)?),
+        _ => None,
+    };
+
+    let qkv = ops::linear_parts(model, &t.qkv_parts(), q_width + 2 * kv_dim, h, n)?;
+    let mut q = Vec::with_capacity(n * q_dim);
+    let mut gate = Vec::with_capacity(if t.gated { n * q_dim } else { 0 });
+    for (i, row) in qkv.chunks_exact(q_width + 2 * kv_dim).enumerate() {
+        if t.gated {
+            // Each head is `[query | gate]`.
+            for head in row[..q_width].chunks_exact(2 * head_dim) {
+                q.extend_from_slice(&head[..head_dim]);
+                gate.extend_from_slice(&head[head_dim..]);
+            }
+        } else {
+            q.extend_from_slice(&row[..q_width]);
+        }
+        let at = (n_past + i) * kv_dim;
+        k[at..at + kv_dim].copy_from_slice(&row[q_width..q_width + kv_dim]);
+        v[at..at + kv_dim].copy_from_slice(&row[q_width + kv_dim..]);
+    }
+    let k_new = &mut k[n_past * kv_dim..(n_past + n) * kv_dim];
+    if let Some(w) = q_norm {
+        q = ops::rms_norm(&q, w, c.norm_eps);
+    }
+    if let Some(w) = k_norm {
+        let normed = ops::rms_norm(k_new, w, c.norm_eps);
+        k_new.copy_from_slice(&normed);
+    }
+    rope.apply(&mut q, c.n_head, n_past);
+    rope.apply(k_new, c.n_head_kv, n_past);
+
+    let mut attn = ops::attention_over(&q, k, v, n_past, c.n_head, c.n_head_kv, head_dim, visible.as_deref());
+    for (a, &g) in attn.iter_mut().zip(&gate) {
+        *a *= ops::sigmoid(g);
+    }
+    ops::linear_layer(model, &t.output, &attn, n)
+}
+
+/// The recurrent mixer: every value head keeps a matrix that maps keys to values, corrected
+/// a little towards each new key/value pair and read with the token's query.
+fn delta_mixer(
+    model: &Model,
+    t: &DeltaTensors,
+    state: &MixerState,
+    rec: &mut Recurrent,
+    h: &[f32],
+    n: usize,
+) -> Result<Vec<f32>> {
+    let MixerState::Delta { conv, dt_bias, a, norm } = state else {
+        unreachable!("layer state matches the layer's tensors");
+    };
+    let c = &model.config;
+    let d = delta_config(model)?;
+    let (dim, n_k, n_v) = (d.head_dim, d.n_k_heads, d.n_v_heads);
+    let (key_dim, value_dim, conv_dim) = (d.key_dim(), d.value_dim(), d.conv_dim());
+
+    let qkvz = ops::linear_parts(model, &t.qkvz_parts(), conv_dim + value_dim, h, n)?;
+    let beta_alpha = ops::linear_parts(model, &t.beta_alpha_parts(), 2 * n_v, h, n)?;
+
+    // Queries, keys and values first pass a short causal convolution.
+    let mut qkv = Vec::with_capacity(n * conv_dim);
+    for row in qkvz.chunks_exact(conv_dim + value_dim) {
+        qkv.extend_from_slice(&row[..conv_dim]);
+    }
+    let mut qkv = ops::causal_conv(&mut rec.conv, &qkv, conv, conv_dim, d.conv_kernel, 1);
+    for (i, row) in qkv.chunks_exact_mut(conv_dim).enumerate() {
+        row.iter_mut().for_each(|v| *v = ops::silu(*v));
+        ops::l2_norm(&mut row[..2 * key_dim], dim, c.norm_eps);
+        debug_assert!(i < n);
+    }
+
+    // Heads are independent, tokens are not: each head walks the tokens in order.
+    // `out` is `[n_v, n, dim]` here and transposed below.
+    let mut by_head = vec![0f32; n_v * n * dim];
+    by_head
+        .par_chunks_mut(n * dim)
+        .zip(rec.memory.par_chunks_mut(dim * dim))
+        .enumerate()
+        .for_each(|(vh, (out, memory))| {
+            // Value heads share the key heads in turn.
+            let kh = vh % n_k;
+            for (i, out) in out.chunks_exact_mut(dim).enumerate() {
+                let row = &qkv[i * conv_dim..(i + 1) * conv_dim];
+                let q = &row[kh * dim..(kh + 1) * dim];
+                let k = &row[key_dim + kh * dim..key_dim + (kh + 1) * dim];
+                let v = &row[2 * key_dim + vh * dim..2 * key_dim + (vh + 1) * dim];
+                let beta = ops::sigmoid(beta_alpha[i * 2 * n_v + vh]);
+                let alpha = beta_alpha[i * 2 * n_v + n_v + vh];
+                // `a` is negative, so the memory decays by a factor in (0, 1].
+                let decay = (ops::softplus(alpha + dt_bias[vh]) * a[vh]).exp();
+                ops::delta_step(memory, q, k, v, decay, beta, out);
+            }
+        });
+
+    // Normalise each head's output and gate it with `z`.
+    let mut out = vec![0f32; n * value_dim];
+    for (i, (out, row)) in out.chunks_exact_mut(value_dim).zip(qkvz.chunks_exact(conv_dim + value_dim)).enumerate() {
+        let z = &row[conv_dim..];
+        for vh in 0..n_v {
+            let read = &by_head[(vh * n + i) * dim..(vh * n + i + 1) * dim];
+            let normed = ops::rms_norm(read, norm, c.norm_eps);
+            for ((o, &x), &z) in out[vh * dim..(vh + 1) * dim].iter_mut().zip(&normed).zip(&z[vh * dim..]) {
+                *o = x * if d.sigmoid_gate { ops::sigmoid(z) } else { ops::silu(z) };
+            }
+        }
+    }
+    ops::linear_layer(model, &t.output, &out, n)
+}
+
+/// Raw bytes of expert `e` in a stack of `n_expert` equally sized matrices.
+fn expert<'a>(model: &'a Model, stack: &TensorInfo, e: usize, n_expert: usize) -> Result<&'a [u8]> {
+    let data = model.gguf.tensor_data(stack)?;
+    let each = data.len() / n_expert;
+    if stack.ty.byte_size(stack.n_elements() / n_expert as u64) != Some(each as u64) {
+        return Err(Error::Unsupported(format!(
+            "tensor `{}`: experts do not start on block boundaries of {}",
+            stack.name, stack.ty
+        )));
+    }
+    Ok(&data[e * each..(e + 1) * each])
+}
+
+/// Feed-forward block made of many small ones, of which each token uses the few its router
+/// scores highest, plus one shared by all tokens.
+fn moe_ffn(model: &Model, t: &MoeTensors, shared_gate: Option<&[f32]>, h: &[f32], n: usize) -> Result<Vec<f32>> {
+    let c = &model.config;
+    let m = c.moe.as_ref().expect("expert tensors imply expert parameters");
+    let n_embd = c.n_embd;
+    let scores = ops::linear_layer(model, &t.router, h, n)?;
+
+    let mut out = vec![0f32; n * n_embd];
+    for ((out, x), scores) in out
+        .chunks_exact_mut(n_embd)
+        .zip(h.chunks_exact(n_embd))
+        .zip(scores.chunks_exact(m.n_expert))
+    {
+        let mut probs = scores.to_vec();
+        ops::softmax(&mut probs);
+        let mut order: Vec<usize> = (0..m.n_expert).collect();
+        order.sort_unstable_by(|&a, &b| probs[b].total_cmp(&probs[a]).then(a.cmp(&b)));
+        let chosen = &order[..m.n_used];
+        let total: f32 = chosen.iter().map(|&e| probs[e]).sum();
+        for &e in chosen {
+            let gate = ops::linear_raw(t.gate.ty, expert(model, &t.gate, e, m.n_expert)?, n_embd, m.n_ff, x, 1)?;
+            let up = ops::linear_raw(t.up.ty, expert(model, &t.up, e, m.n_expert)?, n_embd, m.n_ff, x, 1)?;
+            let act: Vec<f32> = gate.iter().zip(&up).map(|(&g, &u)| ops::silu(g) * u).collect();
+            let down = ops::linear_raw(t.down.ty, expert(model, &t.down, e, m.n_expert)?, m.n_ff, n_embd, &act, 1)?;
+            let weight = probs[e] / total;
+            for (o, &d) in out.iter_mut().zip(&down) {
+                *o += weight * d;
+            }
+        }
+    }
+
+    if let (Some(s), Some(gate_inp)) = (&t.shared, shared_gate) {
+        let up = ops::linear_parts(model, &s.proj.parts(), 2 * m.n_ff_shared, h, n)?;
+        let act = ops::swiglu(&up, m.n_ff_shared);
+        let down = ops::linear_layer(model, &s.down, &act, n)?;
+        for ((out, down), x) in out.chunks_exact_mut(n_embd).zip(down.chunks_exact(n_embd)).zip(h.chunks_exact(n_embd)) {
+            let weight = ops::sigmoid(ops::dot(gate_inp, x));
+            for (o, &d) in out.iter_mut().zip(down) {
+                *o += weight * d;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Rows of the n-gram embedding table for the token at `at` of `tokens`: each n-gram ending
+/// there is hashed to one row per head.
+fn ple_rows(p: &PleConfig, tokens: &[TokenId], at: usize, rows: &mut Vec<u64>) {
+    // The window, newest first. An end token, or the start, cuts it: everything at and
+    // before the cut reads as the end token. A token's own end token does not.
+    let mut window = vec![tokens[at] as u64; p.ngram];
+    let mut cut = false;
+    for (back, slot) in window.iter_mut().enumerate().skip(1) {
+        cut = cut || back > at || tokens[at - back] == p.eos;
+        *slot = if cut { p.eos as u64 } else { tokens[at - back] as u64 };
+    }
+    for n in 2..=p.ngram {
+        let mixed = window[..n]
+            .iter()
+            .zip(&p.multipliers)
+            .fold(0u64, |acc, (&t, &m)| acc ^ t.wrapping_mul(m));
+        for g in 0..p.heads_per_ngram {
+            let head = (n - 2) * p.heads_per_ngram + g;
+            rows.push(mixed % p.head_sizes[head] + p.head_offsets[head]);
+        }
+    }
+}
+
+/// Add what the n-gram embeddings of the new tokens say to the residual streams.
+#[allow(clippy::too_many_arguments)]
+fn ple_inject(
+    model: &Model,
+    t: &PleTensors,
+    w: &PleWeights,
+    rec: &mut Recurrent,
+    tokens: &[TokenId],
+    n_past: usize,
+    x: &mut [f32],
+    n: usize,
+) -> Result<()> {
+    let c = &model.config;
+    let (Some(p), Some(table)) = (&c.ple, &model.tensors.ple_table) else {
+        return Err(Error::InvalidModel("n-gram embedding layer without its table".into()));
+    };
+    let (n_embd, n_streams) = (c.n_embd, c.n_streams());
+
+    // Gather the rows of each token side by side.
+    let data = model.gguf.tensor_data(table)?;
+    let row_bytes = table
+        .ty
+        .byte_size(p.head_dim as u64)
+        .ok_or_else(|| Error::Unsupported(format!("tensor `{}`: rows are not whole blocks", table.name)))?
+        as usize;
+    let mut rows = Vec::with_capacity(n * p.n_heads());
+    for i in 0..n {
+        ple_rows(p, tokens, n_past + i, &mut rows);
+    }
+    let mut emb = vec![0f32; rows.len() * p.head_dim];
+    for (&row, out) in rows.iter().zip(emb.chunks_exact_mut(p.head_dim)) {
+        let start = row as usize * row_bytes;
+        quant::dequantize(table.ty, &data[start..start + row_bytes], out)?;
+    }
+    if model.tensors.ple_scale != 1.0 {
+        emb.iter_mut().for_each(|v| *v *= model.tensors.ple_scale);
+    }
+
+    // How much each stream takes of the embedding's value depends on how well the
+    // embedding's key matches what the stream holds.
+    let key = ops::linear_layer(model, &t.key, &emb, n)?;
+    let value = ops::linear_layer(model, &t.value, &emb, n)?;
+    let key = ops::rms_norm_groups(&key, &w.norm_key, n_embd, c.norm_eps);
+    let query = ops::rms_norm_groups(x, &w.norm_query, n_embd, c.norm_eps);
+    let mut gated = vec![0f32; x.len()];
+    for (((gated, key), query), value) in gated
+        .chunks_exact_mut(n_streams * n_embd)
+        .zip(key.chunks_exact(n_streams * n_embd))
+        .zip(query.chunks_exact(n_streams * n_embd))
+        .zip(value.chunks_exact(n_embd))
+    {
+        for ((gs, ks), qs) in gated.chunks_exact_mut(n_embd).zip(key.chunks_exact(n_embd)).zip(query.chunks_exact(n_embd)) {
+            let s = ops::dot(ks, qs) / (n_embd as f32).sqrt();
+            // Signed square root, then sigmoid.
+            let sign = if s > 0.0 { 1.0 } else if s < 0.0 { -1.0 } else { 0.0 };
+            let gate = ops::sigmoid(sign * s.abs().max(1e-6).sqrt());
+            for (g, &v) in gs.iter_mut().zip(value) {
+                *g = v * gate;
+            }
+        }
+    }
+
+    // A convolution over the last few n-gram spans smooths the injection over time.
+    let normed = ops::rms_norm_groups(&gated, &w.norm_conv, n_embd, c.norm_eps);
+    let conv = ops::causal_conv(&mut rec.ple_conv, &normed, &w.conv, n_streams * n_embd, p.conv_kernel, p.ngram);
+    for ((x, &g), &cv) in x.iter_mut().zip(&gated).zip(&conv) {
+        *x += g + ops::silu(cv);
+    }
+    Ok(())
 }
 
 impl Backend for CpuBackend {
@@ -67,42 +649,43 @@ impl Backend for CpuBackend {
         let c = &model.config;
         check_eval_args(tokens, self.n_past, self.n_ctx, c.n_vocab)?;
         let n = tokens.len();
-        let (q_dim, kv_dim) = (c.q_dim(), c.kv_dim());
         let n_past = self.n_past;
+        let (n_embd, n_streams) = (c.n_embd, c.n_streams());
+        self.tokens.truncate(n_past);
+        self.tokens.extend_from_slice(tokens);
 
-        let mut x = ops::embed(model, &model.tensors.token_embd, tokens)?;
-
-        for (layer, w) in self.layers.iter_mut().zip(&model.tensors.layers) {
-            // Self-attention.
-            let h = ops::rms_norm(&x, &layer.attn_norm, c.norm_eps);
-            let qkv = ops::linear_parts(model, &w.qkv_parts(), c.qkv_dim(), &h, n)?;
-            let mut q = Vec::with_capacity(n * q_dim);
-            for (t, row) in qkv.chunks_exact(q_dim + 2 * kv_dim).enumerate() {
-                q.extend_from_slice(&row[..q_dim]);
-                let at = (n_past + t) * kv_dim;
-                layer.k[at..at + kv_dim].copy_from_slice(&row[q_dim..q_dim + kv_dim]);
-                layer.v[at..at + kv_dim].copy_from_slice(&row[q_dim + kv_dim..]);
+        // Every residual stream starts as the token embedding.
+        let embd = ops::embed(model, &model.tensors.token_embd, tokens)?;
+        let mut x = Vec::with_capacity(n * n_streams * n_embd);
+        for row in embd.chunks_exact(n_embd) {
+            for _ in 0..n_streams {
+                x.extend_from_slice(row);
             }
-            self.rope.apply(&mut q, c.n_head, n_past);
-            self.rope.apply(
-                &mut layer.k[n_past * kv_dim..(n_past + n) * kv_dim],
-                c.n_head_kv,
-                n_past,
-            );
-            let attn = ops::attention(&q, &layer.k, &layer.v, n_past, c.n_head, c.n_head_kv, c.head_dim);
-            let attn = ops::linear_layer(model, &w.attn_output, &attn, n)?;
-            ops::add_assign(&mut x, &attn);
-
-            // Feed-forward.
-            let h = ops::rms_norm(&x, &layer.ffn_norm, c.norm_eps);
-            let up = ops::linear_parts(model, &w.gate_up_parts(), 2 * c.n_ff, &h, n)?;
-            let act = ops::swiglu(&up, c.n_ff);
-            let down = ops::linear_layer(model, &w.ffn_down, &act, n)?;
-            ops::add_assign(&mut x, &down);
         }
 
-        let last = &x[(n - 1) * c.n_embd..];
-        let h = ops::rms_norm(last, &self.output_norm, c.norm_eps);
+        for ((layer, w), rec) in self.layers.iter_mut().zip(&model.tensors.layers).zip(&mut self.recurrent) {
+            if let (Some(t), Some(pw)) = (&w.ple, &layer.ple) {
+                ple_inject(model, t, pw, rec, &self.tokens, n_past, &mut x, n)?;
+            }
+
+            // Token mixer.
+            let (h, inject) = read_residual(model, &w.attn_pre, &layer.attn_pre, &x, n)?;
+            let mixed = match &w.mixer {
+                Mixer::Attention(t) => {
+                    attention_mixer(model, t, &mut layer.mixer, &self.rope, self.index_rope.as_ref(), &h, n_past, n)?
+                }
+                Mixer::Delta(t) => delta_mixer(model, t, &layer.mixer, rec, &h, n)?,
+            };
+            write_residual(&mut x, &mixed, inject.as_deref(), n_embd);
+
+            // Feed-forward.
+            let (h, inject) = read_residual(model, &w.ffn_pre, &layer.ffn_pre, &x, n)?;
+            let down = feed_forward(model, w, layer, &h, n)?;
+            write_residual(&mut x, &down, inject.as_deref(), n_embd);
+        }
+
+        let last = &x[(n - 1) * n_streams * n_embd..];
+        let (h, _) = read_residual(model, &model.tensors.output_pre, &self.output_pre, last, 1)?;
         let logits = ops::linear_layer(model, &model.tensors.output, &h, 1)?;
         self.n_past += n;
         Ok(logits)
@@ -117,7 +700,46 @@ impl Backend for CpuBackend {
     }
 
     fn truncate(&mut self, n: usize) {
-        self.n_past = self.n_past.min(n);
+        if n >= self.n_past {
+            return;
+        }
+        if !self.model.config.is_recurrent() {
+            self.n_past = n;
+            return;
+        }
+        // The recurrent state exists only for the positions it was saved at: go back to the
+        // latest of those, or to the start.
+        self.checkpoints.retain(|(at, _)| *at <= n);
+        match self.checkpoints.last() {
+            Some((at, state)) => {
+                self.n_past = *at;
+                self.recurrent.clone_from(state);
+            }
+            None => {
+                self.n_past = 0;
+                for rec in &mut self.recurrent {
+                    rec.conv.fill(0.0);
+                    rec.memory.fill(0.0);
+                    rec.ple_conv.fill(0.0);
+                }
+            }
+        }
+        self.tokens.truncate(self.n_past);
+    }
+
+    fn checkpoint(&mut self) {
+        if !self.model.config.is_recurrent() || self.n_past == 0 {
+            return;
+        }
+        self.checkpoints.retain(|(at, _)| *at < self.n_past);
+        if self.checkpoints.len() == MAX_CHECKPOINTS {
+            self.checkpoints.remove(0);
+        }
+        self.checkpoints.push((self.n_past, self.recurrent.clone()));
+    }
+
+    fn keeps_checkpoints(&self) -> bool {
+        self.model.config.is_recurrent()
     }
 
     fn max_batch(&self) -> usize {
@@ -126,5 +748,16 @@ impl Backend for CpuBackend {
 
     fn name(&self) -> &'static str {
         "cpu"
+    }
+}
+
+fn feed_forward(model: &Model, w: &LayerTensors, layer: &Layer, h: &[f32], n: usize) -> Result<Vec<f32>> {
+    match &w.ffn {
+        Ffn::Dense { proj, down } => {
+            let n_ff = model.config.n_ff;
+            let up = ops::linear_parts(model, &proj.parts(), 2 * n_ff, h, n)?;
+            ops::linear_layer(model, down, &ops::swiglu(&up, n_ff), n)
+        }
+        Ffn::Moe(t) => moe_ffn(model, t, layer.shared_gate.as_deref(), h, n),
     }
 }

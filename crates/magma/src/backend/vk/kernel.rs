@@ -205,6 +205,20 @@ impl Recorder<'_> {
         self.barrier();
     }
 
+    /// Set `size` bytes of a buffer to zero. `offset` and `size` are multiples of four.
+    pub fn zero(&self, dst: &Buffer, offset: u64, size: u64) {
+        assert!(offset + size <= dst.size(), "zero out of bounds");
+        assert!(offset % 4 == 0 && size % 4 == 0, "zero: unaligned range");
+        if size == 0 {
+            return;
+        }
+        // SAFETY: recording state, live handle, in-bounds aligned range (checked above).
+        unsafe {
+            self.gpu.device.cmd_fill_buffer(self.cmd, dst.handle, offset, size, 0);
+        }
+        self.barrier();
+    }
+
     /// Make all writes so far visible to every later compute or transfer command.
     fn barrier(&self) {
         use vk::AccessFlags as A;
@@ -579,6 +593,59 @@ struct SwigluParams {
     n: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct NormGroupsParams {
+    n: u32,
+    x_off: u32,
+    x_stride: u32,
+    x_group: u32,
+    y_off: u32,
+    y_stride: u32,
+    w_len: u32,
+    eps: f32,
+    l2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GateParams {
+    n: u32,
+    n_groups: u32,
+    s_off: u32,
+    s_stride: u32,
+    s_group: u32,
+    d_off: u32,
+    d_stride: u32,
+    silu: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ConvParams {
+    channels: u32,
+    kernel: u32,
+    h_off: u32,
+    x_off: u32,
+    x_stride: u32,
+    y_off: u32,
+    y_stride: u32,
+    silu: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DeltaParams {
+    dim: u32,
+    n_k: u32,
+    n_v: u32,
+    n_tok: u32,
+    s_off: u32,
+    v_off: u32,
+    v_stride: u32,
+    scale: f32,
+}
+
 /// Where a run of token rows lives inside a buffer of f32 elements.
 #[derive(Clone, Copy)]
 pub struct Rows<'a> {
@@ -614,6 +681,15 @@ impl<'a> Rows<'a> {
     }
 }
 
+/// Geometry of a gated delta layer: `n_k` query and key heads and `n_v` value heads, each
+/// `dim` wide. Value head `i` uses query and key head `i % n_k`.
+#[derive(Debug, Clone, Copy)]
+pub struct DeltaHeads {
+    pub dim: usize,
+    pub n_k: usize,
+    pub n_v: usize,
+}
+
 /// Attention geometry.
 #[derive(Debug, Clone, Copy)]
 pub struct Heads {
@@ -635,6 +711,10 @@ pub struct Kernels {
     attn_mix: Kernel,
     swiglu: Kernel,
     bias: Kernel,
+    norm_groups: Kernel,
+    gate: Kernel,
+    conv: Kernel,
+    delta: Kernel,
 }
 
 impl Kernels {
@@ -677,6 +757,10 @@ impl Kernels {
             attn_mix: Kernel::new(gpu, "attn_mix", 3, size_of::<AttnMixParams>(), None)?,
             swiglu: Kernel::new(gpu, "swiglu", 2, size_of::<SwigluParams>(), None)?,
             bias: Kernel::new(gpu, "bias", 2, size_of::<BiasParams>(), None)?,
+            norm_groups: Kernel::new(gpu, "norm_groups", 3, size_of::<NormGroupsParams>(), None)?,
+            gate: Kernel::new(gpu, "gate", 2, size_of::<GateParams>(), None)?,
+            conv: Kernel::new(gpu, "conv", 4, size_of::<ConvParams>(), None)?,
+            delta: Kernel::new(gpu, "delta", 6, size_of::<DeltaParams>(), None)?,
         })
     }
 
@@ -889,5 +973,210 @@ impl Kernels {
         assert!(act.size() as usize / 4 >= n_tok * n, "swiglu output too small");
         let params = SwigluParams { n: n as u32 };
         rec.dispatch(&self.swiglu, &[up, act], &params, [(n as u32).div_ceil(64), n_tok as u32, 1]);
+    }
+
+    /// Normalise `n_groups` groups of `n` elements in each of `n_tok` rows, each group on
+    /// its own. Groups start `x_group` elements apart in `x` and are written next to each
+    /// other in `y`, which must be another buffer.
+    ///
+    /// With `weight`: `y = x / sqrt(mean(x^2) + eps) * weight`, the weight repeating over
+    /// the row when it is shorter. Without: `y = x / sqrt(sum(x^2) + eps)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn norm_groups(
+        &self,
+        rec: &Recorder<'_>,
+        x: Rows<'_>,
+        x_group: usize,
+        weight: Option<&Buffer>,
+        y: Rows<'_>,
+        n: usize,
+        n_groups: usize,
+        n_tok: usize,
+        eps: f32,
+    ) {
+        if n == 0 || n_groups == 0 || n_tok == 0 {
+            return;
+        }
+        assert!(x_group >= n, "norm_groups: groups overlap");
+        assert!(x.buffer.handle != y.buffer.handle, "norm_groups: input and output must differ");
+        x.check(n_tok, (n_groups - 1) * x_group + n, "norm_groups input");
+        y.check(n_tok, n_groups * n, "norm_groups output");
+        let w_len = weight.map_or(0, |w| w.size() as usize / 4);
+        assert!(
+            weight.is_none() || (w_len > 0 && w_len % n == 0 && (n_groups * n) % w_len == 0),
+            "norm_groups: a weight of {w_len} elements does not fit {n_groups} groups of {n}"
+        );
+        let params = NormGroupsParams {
+            n: n as u32,
+            x_off: x.offset as u32,
+            x_stride: x.stride as u32,
+            x_group: x_group as u32,
+            y_off: y.offset as u32,
+            y_stride: y.stride as u32,
+            w_len: w_len as u32,
+            eps,
+            l2: weight.is_none() as u32,
+        };
+        // The weight binding is never read without a weight; any buffer will do.
+        let bound = weight.unwrap_or(x.buffer);
+        rec.dispatch(&self.norm_groups, &[x.buffer, bound, y.buffer], &params, [n_groups as u32, n_tok as u32, 1]);
+    }
+
+    /// `dst *= sigmoid(src)`, or `dst *= silu(src)` with `silu`, for `n_groups` groups of
+    /// `n` elements in each of `n_tok` rows. Groups are next to each other in `dst` and
+    /// start `s_group` elements apart in `src`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gate(
+        &self,
+        rec: &Recorder<'_>,
+        src: Rows<'_>,
+        s_group: usize,
+        dst: Rows<'_>,
+        n: usize,
+        n_groups: usize,
+        n_tok: usize,
+        silu: bool,
+    ) {
+        if n == 0 || n_groups == 0 || n_tok == 0 {
+            return;
+        }
+        assert!(src.buffer.handle != dst.buffer.handle, "gate: source and destination must differ");
+        src.check(n_tok, (n_groups - 1) * s_group + n, "gate source");
+        dst.check(n_tok, n_groups * n, "gate destination");
+        let params = GateParams {
+            n: n as u32,
+            n_groups: n_groups as u32,
+            s_off: src.offset as u32,
+            s_stride: src.stride as u32,
+            s_group: s_group as u32,
+            d_off: dst.offset as u32,
+            d_stride: dst.stride as u32,
+            silu: silu as u32,
+        };
+        rec.dispatch(
+            &self.gate,
+            &[src.buffer, dst.buffer],
+            &params,
+            [((n * n_groups) as u32).div_ceil(64), n_tok as u32, 1],
+        );
+    }
+
+    /// Depthwise causal convolution over `n_tok` rows of `channels` inputs, then SiLU if
+    /// `silu`: `y[t][c] = sum_k weight[k + c * kernel] * input[t - (kernel - 1 - k)][c]`.
+    ///
+    /// `history` holds, from element `h_off`, the `kernel - 1` input rows before `x`, oldest
+    /// first; it is advanced past `x`, so the next call continues where this one ended.
+    #[allow(clippy::too_many_arguments)]
+    pub fn causal_conv(
+        &self,
+        rec: &Recorder<'_>,
+        history: &Buffer,
+        h_off: usize,
+        x: Rows<'_>,
+        weight: &Buffer,
+        y: Rows<'_>,
+        channels: usize,
+        kernel: usize,
+        n_tok: usize,
+        silu: bool,
+    ) {
+        if channels == 0 || n_tok == 0 {
+            return;
+        }
+        let past = kernel.checked_sub(1).expect("causal_conv: empty kernel");
+        x.check(n_tok, channels, "causal_conv input");
+        y.check(n_tok, channels, "causal_conv output");
+        assert!(
+            history.handle != x.buffer.handle && history.handle != y.buffer.handle && x.buffer.handle != y.buffer.handle,
+            "causal_conv: history, input and output must be different buffers"
+        );
+        assert!((h_off + past * channels) as u64 * 4 <= history.size(), "causal_conv: history too small");
+        assert!(weight.size() >= (kernel * channels) as u64 * 4, "causal_conv: weight too small");
+        let params = ConvParams {
+            channels: channels as u32,
+            kernel: kernel as u32,
+            h_off: h_off as u32,
+            x_off: x.offset as u32,
+            x_stride: x.stride as u32,
+            y_off: y.offset as u32,
+            y_stride: y.stride as u32,
+            silu: silu as u32,
+        };
+        rec.dispatch(
+            &self.conv,
+            &[history, x.buffer, weight, y.buffer],
+            &params,
+            [(channels as u32).div_ceil(64), n_tok as u32, 1],
+        );
+
+        // The history becomes the last `past` rows of [history | x]. Rows move one at a
+        // time, towards the front, so no copy overlaps itself.
+        let row = |i: usize| ((h_off + i * channels) * 4) as u64;
+        let bytes = (channels * 4) as u64;
+        let kept = past.saturating_sub(n_tok);
+        for i in 0..kept {
+            rec.copy(history, row(i + n_tok), history, row(i), bytes);
+        }
+        for i in kept..past {
+            let token = n_tok - (past - i);
+            rec.copy(x.buffer, ((x.offset + token * x.stride) * 4) as u64, history, row(i), bytes);
+        }
+    }
+
+    /// The gated delta rule over `n_tok` tokens in order (see `shaders/delta.comp`).
+    ///
+    /// * `state`: from element `s_off` (a multiple of four, as `dim` is), `[n_v, dim, dim]`
+    ///   memories, updated in place
+    /// * `qk`: `[n_tok, 2 * n_k * dim]`, queries then keys
+    /// * `v`: rows of `n_v * dim` values
+    /// * `beta_alpha`: `[n_tok, 2 * n_v]`
+    /// * `rates`: `[2 * n_v]`, the decay biases then the decay rates
+    /// * `out`: `[n_tok, n_v * dim]`
+    #[allow(clippy::too_many_arguments)]
+    pub fn delta(
+        &self,
+        rec: &Recorder<'_>,
+        state: &Buffer,
+        s_off: usize,
+        qk: &Buffer,
+        v: Rows<'_>,
+        beta_alpha: &Buffer,
+        rates: &Buffer,
+        out: &Buffer,
+        heads: DeltaHeads,
+        n_tok: usize,
+    ) {
+        let DeltaHeads { dim, n_k, n_v } = heads;
+        if n_tok == 0 || dim == 0 || n_v == 0 {
+            return;
+        }
+        let elems = |b: &Buffer| b.size() as usize / 4;
+        assert!(n_k > 0, "delta: no key heads");
+        assert!(dim % 4 == 0 && s_off % 4 == 0, "delta: head width and state offset must be multiples of four");
+        assert!(elems(state) >= s_off + n_v * dim * dim, "delta: state too small");
+        assert!(elems(qk) >= n_tok * 2 * n_k * dim, "delta: query/key buffer too small");
+        v.check(n_tok, n_v * dim, "delta values");
+        assert!(elems(beta_alpha) >= n_tok * 2 * n_v, "delta: beta/alpha buffer too small");
+        assert!(elems(rates) >= 2 * n_v, "delta: rates too small");
+        assert!(elems(out) >= n_tok * n_v * dim, "delta: output too small");
+        let others = [qk.handle, v.buffer.handle, beta_alpha.handle, rates.handle, out.handle];
+        assert!(!others.contains(&state.handle), "delta: the state must be a buffer of its own");
+        assert!(out.handle != qk.handle && out.handle != v.buffer.handle, "delta: output aliases an input");
+        let params = DeltaParams {
+            dim: dim as u32,
+            n_k: n_k as u32,
+            n_v: n_v as u32,
+            n_tok: n_tok as u32,
+            s_off: s_off as u32,
+            v_off: v.offset as u32,
+            v_stride: v.stride as u32,
+            scale: 1.0 / (dim as f32).sqrt(),
+        };
+        rec.dispatch(
+            &self.delta,
+            &[state, qk, v.buffer, beta_alpha, rates, out],
+            &params,
+            [(dim as u32).div_ceil(64), n_v as u32, 1],
+        );
     }
 }

@@ -387,6 +387,9 @@ fn verify(path: &PathBuf, prompt: &str, steps: usize, tolerance: f32) -> Result<
     println!("prompt: {} tokens", tokens.len());
     let (c, g) = (eval_batched(&mut cpu, &tokens[..split])?, eval_batched(&mut gpu, &tokens[..split])?);
     check(&format!("batch of {split}"), &c, &g);
+    // Models with recurrent layers can only go back to a position saved like this.
+    cpu.checkpoint();
+    gpu.checkpoint();
     let mut last = Vec::new();
     for (i, &t) in tokens[split..].iter().enumerate() {
         let (c, g) = (cpu.eval(&[t])?, gpu.eval(&[t])?);
@@ -408,10 +411,15 @@ fn verify(path: &PathBuf, prompt: &str, steps: usize, tolerance: f32) -> Result<
 
     // 3. Rewind and re-evaluate the tail as a batch on the GPU: truncation plus a batch that
     //    attends to cached positions must reproduce the same logits.
-    let keep = split;
-    gpu.truncate(keep);
+    gpu.truncate(split);
+    cpu.truncate(split);
+    let keep = gpu.n_past();
+    anyhow::ensure!(
+        keep == cpu.n_past() && keep <= split,
+        "after rewinding to {split} the GPU is at {keep} and the CPU at {}",
+        cpu.n_past()
+    );
     let g = eval_batched(&mut gpu, &tokens[keep..])?;
-    cpu.truncate(keep);
     let c = eval_batched(&mut cpu, &tokens[keep..])?;
     check(&format!("rewind to {keep}, batch of {}", tokens.len() - keep), &c, &g);
 

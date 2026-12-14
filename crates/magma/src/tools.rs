@@ -5,6 +5,8 @@
 //! * `<|tool_call|>[{"name": ..., "arguments": {...}}]<|/tool_call|>` (Phi-4)
 //! * `<tool_call>{"name": ..., "arguments": {...}}</tool_call>`, possibly repeated (Hermes,
 //!   Qwen)
+//! * `<tool_call><function=NAME><parameter=KEY>value</parameter>...</function></tool_call>`
+//!   (Qwen 3.5, Qwen 4); recognised, but not constrained
 //! * `<|python_tag|>{...}` or a reply that is nothing but a JSON object or array with
 //!   `name` and `parameters`/`arguments` (Llama 3)
 //!
@@ -154,9 +156,78 @@ fn calls_in(value: Value, known: &[String], out: &mut Vec<ToolCall>) -> Option<(
     }
 }
 
+/// `(tool, parameter)` pairs whose schema type is `string`, from OpenAI tool definitions.
+pub fn string_parameters(tools: &[Value]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for tool in tools {
+        let function = tool.get("function").unwrap_or(tool);
+        let (Some(name), Some(properties)) = (
+            function.get("name").and_then(Value::as_str),
+            function.pointer("/parameters/properties").and_then(Value::as_object),
+        ) else {
+            continue;
+        };
+        for (key, schema) in properties {
+            if schema.get("type").and_then(Value::as_str) == Some("string") {
+                out.push((name.to_string(), key.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// One call in function-tag notation, starting after `<function=`:
+/// `NAME><parameter=KEY>value</parameter>...</function>`. Returns the call and the text
+/// after it.
+///
+/// Values are written bare, so their type is not marked: a parameter declared as a string
+/// (see [`string_parameters`]) is taken literally, any other is read as JSON where it is
+/// JSON and as a string where it is not.
+fn function_tag_call<'a>(
+    text: &'a str,
+    known: &[String],
+    strings: &[(String, String)],
+) -> Option<(ToolCall, &'a str)> {
+    let (name, mut rest) = text.split_once('>')?;
+    let name = name.trim();
+    if !known.iter().any(|k| k == name) {
+        return None;
+    }
+    let mut arguments = serde_json::Map::new();
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("</function>") {
+            let call = ToolCall {
+                id: String::new(),
+                name: name.to_string(),
+                arguments: Value::Object(arguments),
+            };
+            return Some((call, after));
+        }
+        let (key, value) = rest.strip_prefix("<parameter=")?.split_once('>')?;
+        let (value, after) = value.split_once("</parameter>")?;
+        // The value sits on lines of its own.
+        let value = value.strip_prefix('\n').unwrap_or(value);
+        let value = value.strip_suffix('\n').unwrap_or(value);
+        let key = key.trim();
+        let literal = strings.iter().any(|(tool, param)| tool == name && param == key);
+        let value = match serde_json::from_str::<Value>(value) {
+            Ok(json) if !literal => json,
+            _ => Value::String(value.to_string()),
+        };
+        arguments.insert(key.to_string(), value);
+        rest = after;
+    }
+}
+
 /// Split a complete reply into its text and its tool calls. `known` lists the tool names
 /// that were offered. Returns `None` if the reply contains no valid call.
 pub fn parse(text: &str, known: &[String]) -> Option<(String, Vec<ToolCall>)> {
+    parse_typed(text, known, &[])
+}
+
+/// [`parse`], knowing which parameters are strings (see [`string_parameters`]).
+pub fn parse_typed(text: &str, known: &[String], strings: &[(String, String)]) -> Option<(String, Vec<ToolCall>)> {
     let (content, mut rest) = match first_opener(text) {
         Some(at) => (text[..at].trim_end(), &text[at..]),
         None => {
@@ -184,6 +255,12 @@ pub fn parse(text: &str, known: &[String]) -> Option<(String, Vec<ToolCall>)> {
         if rest.is_empty() {
             break;
         }
+        if let Some(after) = rest.strip_prefix("<function=") {
+            let (call, after) = function_tag_call(after, known, strings)?;
+            calls.push(call);
+            rest = after;
+            continue;
+        }
         // Small models sometimes double the opening brace, with or without a matching extra
         // closing one ("{{...}}" or "{{...}"), echoing template syntax.
         let doubled = rest.starts_with("{{");
@@ -203,6 +280,8 @@ pub fn parse(text: &str, known: &[String]) -> Option<(String, Vec<ToolCall>)> {
 /// arrives, except for anything that is, or could still become, a tool call.
 pub struct ToolStream {
     known: Vec<String>,
+    /// `(tool, parameter)` pairs declared as strings.
+    strings: Vec<(String, String)>,
     /// Text not yet passed on.
     pending: String,
     /// Set once the start of a possible call was seen; everything after it is held.
@@ -214,10 +293,22 @@ impl ToolStream {
     pub fn new(known: Vec<String>) -> Self {
         Self {
             known,
+            strings: Vec::new(),
             pending: String::new(),
             capturing: false,
             passed_any: false,
         }
+    }
+
+    /// Tell the stream the tools' parameter types, for notations that do not mark them.
+    pub fn with_definitions(mut self, tools: &[Value]) -> Self {
+        self.strings = string_parameters(tools);
+        self
+    }
+
+    /// As [`ToolStream::with_definitions`], from the result of [`string_parameters`].
+    pub fn set_string_parameters(&mut self, strings: Vec<(String, String)>) {
+        self.strings = strings;
     }
 
     /// Add generated text; returns the text that is certainly not part of a call.
@@ -256,7 +347,7 @@ impl ToolStream {
     /// The reply is complete: returns the remaining text and the calls that were made.
     pub fn finish(self) -> (String, Vec<ToolCall>) {
         if self.capturing {
-            if let Some(found) = parse(&self.pending, &self.known) {
+            if let Some(found) = parse_typed(&self.pending, &self.known, &self.strings) {
                 return found;
             }
         }
@@ -279,6 +370,41 @@ mod tests {
             name: name.to_string(),
             arguments,
         }
+    }
+
+    #[test]
+    fn parses_function_tag_notation() {
+        let text = "I'll check.\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n<parameter=days>\n3\n</parameter>\n<parameter=zip>\n0150\n</parameter>\n<parameter=tags>\n[\"a\", \"b\"]\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=add>\n</function>\n</tool_call>";
+        let tools = [json!({"type": "function", "function": {"name": "get_weather", "parameters": {
+            "type": "object", "properties": {"city": {"type": "string"}, "zip": {"type": "string"}, "days": {"type": "integer"}}}}})];
+        let strings = string_parameters(&tools);
+        assert_eq!(strings.len(), 2);
+        let weather = |zip: Value| call("get_weather", json!({"city": "Oslo", "days": 3, "zip": zip, "tags": ["a", "b"]}));
+        // Declared strings are taken literally; the rest is JSON where it can be.
+        assert_eq!(
+            parse_typed(text, &known(), &strings),
+            Some(("I'll check.".to_string(), vec![weather(json!("0150")), call("add", json!({}))]))
+        );
+        // Without the declarations, "0150" is still not JSON and stays a string.
+        assert_eq!(parse(text, &known()).unwrap().1[0], weather(json!("0150")));
+
+        // Multi-line values keep their inner line breaks.
+        let text = "<tool_call>\n<function=get_weather>\n<parameter=city>\nline one\nline two\n</parameter>\n</function>\n</tool_call>";
+        assert_eq!(parse(text, &known()).unwrap().1, [call("get_weather", json!({"city": "line one\nline two"}))]);
+
+        // Unknown tools and unfinished calls are text.
+        for bad in [
+            "<tool_call>\n<function=nope>\n</function>\n</tool_call>",
+            "<tool_call>\n<function=add>\n<parameter=a>\n1\n</parameter>",
+            "<tool_call>\n<function=add>\n<parameter=a>\n1\n",
+        ] {
+            assert_eq!(parse(bad, &known()), None, "{bad}");
+        }
+
+        let mut stream = ToolStream::new(known()).with_definitions(&tools);
+        assert_eq!(stream.push("Sure. <tool_call>\n<function=get_weather>\n<parameter=zip>\n12"), "Sure. ");
+        assert_eq!(stream.push("\n</parameter>\n</function>\n</tool_call>"), "");
+        assert_eq!(stream.finish(), (String::new(), vec![call("get_weather", json!({"zip": "12"}))]));
     }
 
     #[test]

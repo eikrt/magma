@@ -20,7 +20,21 @@ pub trait Backend: Send {
     fn n_ctx(&self) -> usize;
 
     /// Forget cached positions `>= n`. No-op if `n >= n_past()`.
+    ///
+    /// A model with recurrent layers can only go back to where its state was saved (see
+    /// [`Backend::checkpoint`]) or to the start, so fewer than `n` positions may remain:
+    /// read [`Backend::n_past`] afterwards.
     fn truncate(&mut self, n: usize);
+
+    /// Make the current position one that [`Backend::truncate`] can return to exactly.
+    /// Only models with recurrent layers need this; a few recent checkpoints are kept.
+    fn checkpoint(&mut self) {}
+
+    /// Whether [`Backend::truncate`] can only return to positions saved with
+    /// [`Backend::checkpoint`].
+    fn keeps_checkpoints(&self) -> bool {
+        false
+    }
 
     /// Largest number of tokens worth passing to one `eval` call.
     fn max_batch(&self) -> usize;

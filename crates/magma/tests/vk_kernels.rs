@@ -8,7 +8,7 @@ use std::sync::Arc;
 use half::f16;
 use magma::backend::cpu::ops;
 use magma::backend::vk::{
-    Buffer, Gpu, GpuOptions, Heads, Kernels, Placement, Rows, Runner, Uploader, Weight, rope_table,
+    Buffer, DeltaHeads, Gpu, GpuOptions, Heads, Kernels, Placement, Rows, Runner, Uploader, Weight, rope_table,
 };
 use magma::gguf::GgmlType;
 
@@ -374,5 +374,176 @@ fn swiglu_matches_cpu() {
         assert_close(&got[..n_tok * n], &ops::swiglu(&up, n), 1e-5, &format!("swiglu n={n}"));
         assert_eq!(got[n_tok * n], 9.0);
     }
+    ctx.finish();
+}
+
+#[test]
+fn norm_groups_matches_cpu() {
+    let Some(mut ctx) = Ctx::new() else { return };
+    let mut rng = Rng(8);
+    // (group width, groups, elements between group starts, weight groups; 0: L2, no weight)
+    for (n, n_groups, x_group, w_groups) in [(4, 1, 4, 1), (64, 3, 64, 1), (100, 2, 150, 2), (256, 5, 512, 1), (128, 6, 128, 0)] {
+        let n_tok = 3;
+        let x_stride = n_groups * x_group + 3;
+        let y_stride = n_groups * n + 1;
+        let x = rng.vec(2 + n_tok * x_stride);
+        let weight = rng.vec(w_groups * n);
+        let (xb, yb) = (ctx.upload(&x), ctx.upload(&vec![5.0; 1 + n_tok * y_stride]));
+        let wb = (w_groups > 0).then(|| ctx.upload(&weight));
+        ctx.runner
+            .run(|rec| {
+                let (src, dst) = (Rows::new(&xb, 2, x_stride), Rows::new(&yb, 1, y_stride));
+                ctx.kernels.norm_groups(rec, src, x_group, wb.as_ref(), dst, n, n_groups, n_tok, 1e-6)
+            })
+            .unwrap();
+        let got = ctx.download(&yb, 1 + n_tok * y_stride);
+        assert_eq!(got[0], 5.0, "wrote before the rows");
+        for t in 0..n_tok {
+            let mut row: Vec<f32> = (0..n_groups)
+                .flat_map(|g| x[2 + t * x_stride + g * x_group..][..n].to_vec())
+                .collect();
+            let want = if w_groups > 0 {
+                ops::rms_norm_groups(&row, &weight, n, 1e-6)
+            } else {
+                ops::l2_norm(&mut row, n, 1e-6);
+                row
+            };
+            let at = 1 + t * y_stride;
+            assert_close(&got[at..at + n_groups * n], &want, 1e-5, &format!("norm_groups n={n} token {t}"));
+            assert_eq!(got[at + n_groups * n], 5.0, "wrote between the rows");
+        }
+    }
+    ctx.finish();
+}
+
+#[test]
+fn gate_matches_cpu() {
+    let Some(mut ctx) = Ctx::new() else { return };
+    let mut rng = Rng(13);
+    for (n, n_groups, s_group, silu) in [(3, 1, 3, false), (64, 4, 128, false), (100, 3, 100, true)] {
+        let n_tok = 3;
+        let s_stride = n_groups * s_group + 2;
+        let d_stride = n_groups * n + 1;
+        let src: Vec<f32> = rng.vec(1 + n_tok * s_stride).iter().map(|v| v * 8.0).collect();
+        let dst = rng.vec(n_tok * d_stride);
+        let (sb, db) = (ctx.upload(&src), ctx.upload(&dst));
+        ctx.runner
+            .run(|rec| {
+                let (s, d) = (Rows::new(&sb, 1, s_stride), Rows::new(&db, 0, d_stride));
+                ctx.kernels.gate(rec, s, s_group, d, n, n_groups, n_tok, silu)
+            })
+            .unwrap();
+        let got = ctx.download(&db, dst.len());
+        let mut want = dst.clone();
+        for t in 0..n_tok {
+            for i in 0..n_groups * n {
+                let z = src[1 + t * s_stride + (i / n) * s_group + i % n];
+                want[t * d_stride + i] *= if silu { ops::silu(z) } else { ops::sigmoid(z) };
+            }
+        }
+        assert_close(&got, &want, 1e-5, &format!("gate n={n} silu={silu}"));
+    }
+    ctx.finish();
+}
+
+#[test]
+fn causal_conv_matches_cpu_across_calls() {
+    let Some(mut ctx) = Ctx::new() else { return };
+    let mut rng = Rng(34);
+    for (channels, kernel, silu) in [(5, 4, false), (200, 4, true), (64, 2, true), (7, 1, false)] {
+        let past = kernel - 1;
+        let weight = rng.vec(kernel * channels);
+        let wb = ctx.upload(&weight);
+        // The history sits at an offset in a larger buffer and starts out as zeros.
+        let h_off = 8;
+        let hb = ctx.upload(&vec![0.0; h_off + past * channels + 4]);
+        let mut history = vec![0.0; past * channels];
+        // Calls shorter than, as long as and longer than the history.
+        for n_tok in [1, 2, 1, past.max(1), 6, 1] {
+            let x_stride = channels + 3;
+            let x = rng.vec(n_tok * x_stride);
+            let rows: Vec<f32> = x.chunks(x_stride).flat_map(|r| r[..channels].to_vec()).collect();
+            let (xb, yb) = (ctx.upload(&x), ctx.device(n_tok * channels));
+            ctx.runner
+                .run(|rec| {
+                    let (src, dst) = (Rows::new(&xb, 0, x_stride), Rows::new(&yb, 0, channels));
+                    ctx.kernels.causal_conv(rec, &hb, h_off, src, &wb, dst, channels, kernel, n_tok, silu)
+                })
+                .unwrap();
+            let mut want = ops::causal_conv(&mut history, &rows, &weight, channels, kernel, 1);
+            if silu {
+                want.iter_mut().for_each(|v| *v = ops::silu(*v));
+            }
+            let what = format!("causal_conv channels={channels} kernel={kernel} tokens={n_tok}");
+            assert_close(&ctx.download(&yb, n_tok * channels), &want, 1e-5, &what);
+            let stored = ctx.download(&hb, h_off + past * channels + 4);
+            assert_eq!(stored[h_off..h_off + past * channels], history[..], "{what}: history");
+            assert!(stored[..h_off].iter().chain(&stored[h_off + past * channels..]).all(|&v| v == 0.0));
+        }
+    }
+    ctx.finish();
+}
+
+#[test]
+fn delta_matches_cpu_across_calls() {
+    let Some(mut ctx) = Ctx::new() else { return };
+    let mut rng = Rng(55);
+    for (dim, n_k, n_v) in [(4, 1, 1), (64, 2, 4), (128, 3, 3), (68, 2, 3)] {
+        let heads = DeltaHeads { dim, n_k, n_v };
+        let (key_dim, value_dim) = (n_k * dim, n_v * dim);
+        // Decay biases, then rates, which are negative.
+        let mut rates = rng.vec(n_v);
+        rates.extend(rng.vec(n_v).iter().map(|v| -v.abs() - 0.05));
+        let rb = ctx.upload(&rates);
+        let s_off = 12;
+        let sb = ctx.upload(&vec![0.0; s_off + n_v * dim * dim + 4]);
+        let mut memory = vec![0f32; n_v * dim * dim];
+
+        for n_tok in [1, 3, 1, 5] {
+            // Queries and keys of unit length, as the layer provides them.
+            let mut qk = rng.vec(n_tok * 2 * key_dim);
+            ops::l2_norm(&mut qk, dim, 1e-6);
+            let v_stride = value_dim + 5;
+            let v = rng.vec(2 + n_tok * v_stride);
+            let ba: Vec<f32> = rng.vec(n_tok * 2 * n_v).iter().map(|x| x * 3.0).collect();
+            let (qkb, vb, bab) = (ctx.upload(&qk), ctx.upload(&v), ctx.upload(&ba));
+            let ob = ctx.device(n_tok * value_dim);
+            ctx.runner
+                .run(|rec| {
+                    let values = Rows::new(&vb, 2, v_stride);
+                    ctx.kernels.delta(rec, &sb, s_off, &qkb, values, &bab, &rb, &ob, heads, n_tok)
+                })
+                .unwrap();
+
+            let mut want = vec![0f32; n_tok * value_dim];
+            for t in 0..n_tok {
+                for vh in 0..n_v {
+                    let kh = vh % n_k;
+                    let q = &qk[t * 2 * key_dim + kh * dim..][..dim];
+                    let k = &qk[t * 2 * key_dim + key_dim + kh * dim..][..dim];
+                    let value = &v[2 + t * v_stride + vh * dim..][..dim];
+                    let beta = ops::sigmoid(ba[t * 2 * n_v + vh]);
+                    let decay = (ops::softplus(ba[t * 2 * n_v + n_v + vh] + rates[vh]) * rates[n_v + vh]).exp();
+                    let state = &mut memory[vh * dim * dim..][..dim * dim];
+                    ops::delta_step(state, q, k, value, decay, beta, &mut want[t * value_dim + vh * dim..][..dim]);
+                }
+            }
+            let what = format!("delta dim={dim} heads={n_k}/{n_v} tokens={n_tok}");
+            assert_close(&ctx.download(&ob, n_tok * value_dim), &want, 2e-5, &what);
+            let stored = ctx.download(&sb, s_off + memory.len() + 4);
+            assert_close(&stored[s_off..s_off + memory.len()], &memory, 2e-5, &format!("{what}: memory"));
+            assert!(stored[..s_off].iter().chain(&stored[s_off + memory.len()..]).all(|&x| x == 0.0));
+        }
+    }
+    ctx.finish();
+}
+
+#[test]
+fn zero_clears_only_its_range() {
+    let Some(mut ctx) = Ctx::new() else { return };
+    let b = ctx.upload(&[7.0; 16]);
+    ctx.runner.run(|rec| rec.zero(&b, 16, 32)).unwrap();
+    let got = ctx.download(&b, 16);
+    assert!(got[..4].iter().chain(&got[12..]).all(|&v| v == 7.0) && got[4..12].iter().all(|&v| v == 0.0), "{got:?}");
     ctx.finish();
 }

@@ -17,6 +17,8 @@ pub struct ChatMessage {
     pub tool_call_id: Option<String>,
     /// For a tool's result: the tool's name, if the client gave it.
     pub name: Option<String>,
+    /// The assistant's reasoning before this message, if the client sent it back.
+    pub reasoning: Option<String>,
 }
 
 impl ChatMessage {
@@ -57,6 +59,36 @@ pub struct ChatTemplate {
 }
 
 const NAME: &str = "chat";
+
+/// Hugging Face templates may wrap what the assistant writes in `{% generation %}` ...
+/// `{% endgeneration %}`, a statement of its own that only marks the text for training
+/// masks. Turn the pair into a block that always renders, keeping the tags' whitespace
+/// control.
+fn without_generation_blocks(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(at) = rest.find("{%") {
+        let (before, tag) = rest.split_at(at + 2);
+        out.push_str(before);
+        let body = tag.trim_start_matches(['-', '+']);
+        let word = body.trim_start();
+        let name_len = word.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(word.len());
+        let replacement = match &word[..name_len] {
+            "generation" => "if true",
+            "endgeneration" => "endif",
+            _ => {
+                rest = tag;
+                continue;
+            }
+        };
+        // Up to the statement's name, then its replacement.
+        out.push_str(&tag[..tag.len() - word.len()]);
+        out.push_str(replacement);
+        rest = &word[name_len..];
+    }
+    out.push_str(rest);
+    out
+}
 /// System prompt used with [`ToolSupport::SystemField`] when the conversation has none.
 const DEFAULT_TOOL_SYSTEM_PROMPT: &str = "You are a helpful assistant with some tools.";
 
@@ -85,6 +117,7 @@ impl ChatTemplate {
                 Ok(python_json(&value, indent))
             },
         );
+        let source = &without_generation_blocks(source);
         env.add_template_owned(NAME, source.to_string())
             .map_err(|e| Error::Tokenizer(format!("the model's chat template does not compile: {e}")))?;
         let tools = if source.contains("message['tools']") || source.contains("message.tools") {
@@ -98,6 +131,9 @@ impl ChatTemplate {
         let call_style = match tools {
             ToolSupport::None => None,
             ToolSupport::SystemField => Some(CallStyle::PHI),
+            // Calls written with tags instead of JSON (Qwen 3.5, Qwen 4): recognised when
+            // they are made, but there is no grammar for them.
+            ToolSupport::Native if source.contains("<function=") => None,
             ToolSupport::Native if source.contains("<tool_call>") => Some(CallStyle::HERMES),
             ToolSupport::Native if source.contains("python_tag") || source.contains("\"parameters\"") => {
                 Some(CallStyle::LLAMA3)
@@ -142,8 +178,20 @@ impl ChatTemplate {
     /// template writes control tokens out as text. That also means control tokens spelled out
     /// inside message contents are honoured, which is how other GGUF runtimes behave too.
     pub fn render(&self, messages: &[ChatMessage], tools: &[Value], add_generation_prompt: bool) -> Result<String> {
+        self.render_with(messages, tools, add_generation_prompt, &Map::new())
+    }
+
+    /// [`ChatTemplate::render`] with additional template variables, such as the switches
+    /// some templates have for reasoning (`enable_thinking`, `reasoning_effort`).
+    pub fn render_with(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[Value],
+        add_generation_prompt: bool,
+        variables: &Map<String, Value>,
+    ) -> Result<String> {
         let uses_tools = !tools.is_empty() || messages.iter().any(ChatMessage::involves_tools);
-        let mut context = Map::new();
+        let mut context = variables.clone();
         let rendered: Vec<Value> = match (self.tools, uses_tools) {
             (ToolSupport::None, true) => {
                 return Err(Error::InvalidInput(
@@ -243,6 +291,9 @@ fn native_message(m: &ChatMessage) -> Value {
     if let Some(name) = &m.name {
         out.insert("name".into(), name.clone().into());
     }
+    if let Some(reasoning) = &m.reasoning {
+        out.insert("reasoning_content".into(), reasoning.clone().into());
+    }
     Value::Object(out)
 }
 
@@ -280,6 +331,17 @@ mod tests {
     use super::*;
 
     const PHI4: &str = "{% for message in messages %}{% if message['role'] == 'system' and 'tools' in message and message['tools'] is not none %}{{ '<|' + message['role'] + '|>' + message['content'] + '<|tool|>' + message['tools'] + '<|/tool|>' + '<|end|>' }}{% else %}{{ '<|' + message['role'] + '|>' + message['content'] + '<|end|>' }}{% endif %}{% endfor %}{% if add_generation_prompt %}{{ '<|assistant|>' }}{% else %}{{ eos_token }}{% endif %}";
+
+    #[test]
+    fn generation_blocks_render_their_body() {
+        let source = "{% for m in messages %}<{{ m.role }}>\n  {%- generation -%}\n  {{ m.content }}\n  {%- endgeneration %}\n{% endfor %}{# generation #}";
+        let t = ChatTemplate::new(source, "", "").unwrap();
+        let messages = [ChatMessage::new("assistant", "Hi"), ChatMessage::new("user", "generation")];
+        assert_eq!(t.render(&messages, &[], false).unwrap(), "<assistant>Hi<user>generation");
+        // Other statements, and text that merely mentions the word, are untouched.
+        let plain = "{% if add_generation_prompt %}generation{% endif %}{%";
+        assert_eq!(without_generation_blocks(plain), plain);
+    }
 
     #[test]
     fn renders_phi4_template() {

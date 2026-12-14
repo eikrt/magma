@@ -21,7 +21,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use magma::template::ChatTemplate;
 use magma::tokenizer::{TokenId, Tokenizer};
-use magma::grammar::Constraint;
+use magma::grammar::{Constraint, Trigger};
+use magma::reasoning::{self, ThinkStream};
 use magma::tools::{self, ToolCall, ToolStream};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -125,11 +126,15 @@ async fn chat_completions(State(state): State<Arc<AppState>>, body: Bytes) -> Re
     let messages = request.messages()?;
     let (tools, choice) = request.options.tools()?;
     let mut text = template
-        .render(&messages, &tools, true)
+        .render_with(&messages, &tools, true, &request.template_variables()?)
         .map_err(|e| ApiError::invalid(e.to_string()))?;
 
-    let mut plan = Plan::default();
+    let mut plan = Plan {
+        reasoning: Some(reasoning::prompt_opens_reasoning(&text)),
+        ..Plan::default()
+    };
     if !tools.is_empty() {
+        plan.string_parameters = tools::string_parameters(&tools);
         plan.tool_names = tools
             .iter()
             .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
@@ -181,6 +186,11 @@ async fn chat_completions(State(state): State<Arc<AppState>>, body: Bytes) -> Re
 struct Plan {
     /// Names of the tools on offer; empty without tools.
     tool_names: Vec<String>,
+    /// `(tool, parameter)` pairs declared as strings.
+    string_parameters: Vec<(String, String)>,
+    /// For chat: whether the prompt ends inside a reasoning block. `None` where reasoning
+    /// is not told apart from the answer.
+    reasoning: Option<bool>,
     constraint: Option<Constraint>,
     /// Text put at the end of the prompt that belongs to the reply.
     prefill: Option<&'static str>,
@@ -195,32 +205,44 @@ async fn completions(State(state): State<Arc<AppState>>, body: Bytes) -> Result<
     respond(&state, Endpoint::Completion, prompt, &request.options, Plan::default()).await
 }
 
-/// Turns generated text into what the client sees: text, and tool calls when tools are on
-/// offer.
+/// Turns generated text into what the client sees: reasoning, text, and tool calls when
+/// tools are on offer.
 struct Reply {
+    think: Option<ThinkStream>,
     tools: Option<ToolStream>,
     call_id_prefix: String,
 }
 
 impl Reply {
-    /// Text to pass on now.
-    fn push(&mut self, text: String) -> String {
-        match &mut self.tools {
+    /// Reasoning and text to pass on now.
+    fn push(&mut self, text: String) -> (String, String) {
+        let (reasoning, text) = match &mut self.think {
+            Some(stream) => {
+                let split = stream.push(&text);
+                (split.reasoning, split.content)
+            }
+            None => (String::new(), text),
+        };
+        let text = match &mut self.tools {
             Some(stream) => stream.push(&text),
             None => text,
-        }
+        };
+        (reasoning, text)
     }
 
-    /// The remaining text and the tool calls, once generation is over.
-    fn finish(&mut self) -> (String, Vec<ToolCall>) {
-        let Some(stream) = self.tools.take() else {
-            return (String::new(), Vec::new());
+    /// The remaining reasoning and text and the tool calls, once generation is over.
+    fn finish(&mut self) -> (String, String, Vec<ToolCall>) {
+        let held = self.think.as_mut().map(ThinkStream::finish).unwrap_or_default();
+        let Some(mut stream) = self.tools.take() else {
+            return (held.reasoning, held.content, Vec::new());
         };
+        let mut text = stream.push(&held.content);
         let (rest, mut calls) = stream.finish();
+        text.push_str(&rest);
         for (i, call) in calls.iter_mut().enumerate() {
             call.id = format!("{}{i}", self.call_id_prefix);
         }
-        (rest, calls)
+        (held.reasoning, text, calls)
     }
 }
 
@@ -247,24 +269,36 @@ async fn respond(
     let fallback_seed = created.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ serial;
     let mut params = options.generate_params(n_ctx - prompt.len(), fallback_seed)?;
     let mut reply = Reply {
+        think: plan.reasoning.map(ThinkStream::new),
         tools: None,
         call_id_prefix: format!("call_{created:x}{serial:04x}"),
     };
     params.constraint = match (plan.constraint, options.response_grammar()?) {
         (Some(calls), _) => Some(calls),
+        // The answer is the document; reasoning in front of it stays free.
+        (None, Some(grammar)) if plan.reasoning == Some(true) => {
+            Some(Constraint::new(grammar, Trigger::Text(reasoning::CLOSE.to_string()), false))
+        }
         (None, Some(grammar)) => Some(Constraint::whole_output(grammar)),
         (None, None) => None,
     };
-    let tool_names = plan.tool_names;
-    if !tool_names.is_empty() {
-        // Call markers that are special tokens would otherwise be generated silently.
-        params.visible_special = tools::OPENERS
+    // Markers that are special tokens would otherwise be generated silently.
+    let visible = |markers: &[&str]| -> Vec<TokenId> {
+        markers
             .iter()
-            .chain(tools::CLOSERS)
             .filter_map(|marker| state.tokenizer.token_id(marker))
             .filter(|&id| state.tokenizer.is_special(id))
-            .collect();
+            .collect()
+    };
+    if plan.reasoning.is_some() {
+        params.visible_special = visible(&[reasoning::OPEN, reasoning::CLOSE]);
+    }
+    let tool_names = plan.tool_names;
+    if !tool_names.is_empty() {
+        params.visible_special.extend(visible(tools::OPENERS));
+        params.visible_special.extend(visible(tools::CLOSERS));
         let mut stream = ToolStream::new(tool_names);
+        stream.set_string_parameters(plan.string_parameters);
         stream.push(plan.prefill.unwrap_or(""));
         reply.tools = Some(stream);
     }
@@ -295,11 +329,15 @@ async fn respond(
             while let Some(event) = events.recv().await {
                 let sent = match event {
                     Event::Text(text) => {
-                        let text = reply.push(text);
-                        if text.is_empty() {
-                            continue;
+                        let (reasoning, text) = reply.push(text);
+                        let mut sent = Ok(());
+                        if !reasoning.is_empty() {
+                            sent = send(meta.reasoning_chunk(&reasoning)).await;
                         }
-                        send(meta.text_chunk(&text)).await
+                        if sent.is_ok() && !text.is_empty() {
+                            sent = send(meta.text_chunk(&text)).await;
+                        }
+                        sent
                     }
                     Event::Done {
                         reason,
@@ -307,10 +345,13 @@ async fn respond(
                         completion_tokens,
                         cached_tokens,
                     } => {
-                        let (rest, calls) = reply.finish();
+                        let (reasoning, rest, calls) = reply.finish();
                         let mut finish = finish_reason(reason);
                         let mut sent = Ok(());
-                        if !rest.is_empty() {
+                        if !reasoning.is_empty() {
+                            sent = send(meta.reasoning_chunk(&reasoning)).await;
+                        }
+                        if sent.is_ok() && !rest.is_empty() {
                             sent = send(meta.text_chunk(&rest)).await;
                         }
                         if sent.is_ok() && !calls.is_empty() {
@@ -340,20 +381,26 @@ async fn respond(
     }
 
     let mut text = String::new();
+    let mut thoughts = String::new();
     while let Some(event) = events.recv().await {
         match event {
-            Event::Text(piece) => text.push_str(&reply.push(piece)),
+            Event::Text(piece) => {
+                let (reasoning, piece) = reply.push(piece);
+                thoughts.push_str(&reasoning);
+                text.push_str(&piece);
+            }
             Event::Done {
                 reason,
                 prompt_tokens,
                 completion_tokens,
                 cached_tokens,
             } => {
-                let (rest, calls) = reply.finish();
+                let (reasoning, rest, calls) = reply.finish();
+                thoughts.push_str(&reasoning);
                 text.push_str(&rest);
                 let finish = if calls.is_empty() { finish_reason(reason) } else { "tool_calls" };
                 let usage = Usage::new(prompt_tokens, completion_tokens, cached_tokens);
-                return Ok(axum::Json(meta.full(&text, &calls, finish, usage)).into_response());
+                return Ok(axum::Json(meta.full(&text, &thoughts, &calls, finish, usage)).into_response());
             }
             Event::Failed(error) => return Err(error),
         }

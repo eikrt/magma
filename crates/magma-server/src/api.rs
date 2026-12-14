@@ -123,6 +123,14 @@ pub struct CommonOptions {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChatRequest {
     pub messages: Vec<RequestMessage>,
+    /// How much the model should reason before answering, for models whose chat template
+    /// has such a switch: `"none"` (or `"off"`) for not at all, otherwise a level the
+    /// template knows.
+    pub reasoning_effort: Option<String>,
+    /// Extension: turn reasoning on or off without naming a level.
+    pub enable_thinking: Option<bool>,
+    /// Extension: further variables for the chat template.
+    pub chat_template_kwargs: Option<serde_json::Map<String, Value>>,
     #[serde(flatten)]
     pub options: CommonOptions,
 }
@@ -140,6 +148,13 @@ pub struct RequestMessage {
     pub tool_call_id: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
+    /// On an assistant message: its reasoning, as this server returns it. Templates that
+    /// keep earlier reasoning in the prompt read it.
+    #[serde(default)]
+    pub reasoning_content: Option<String>,
+    /// The same under the name some other servers use.
+    #[serde(default)]
+    pub reasoning: Option<String>,
 }
 
 /// Message content: a string, or a list of typed parts of which only text is supported.
@@ -327,6 +342,36 @@ impl CommonOptions {
 }
 
 impl ChatRequest {
+    /// Variables for the chat template besides the conversation: the reasoning switches,
+    /// under the names templates commonly read.
+    pub fn template_variables(&self) -> Result<serde_json::Map<String, Value>, ApiError> {
+        let mut variables = self.chat_template_kwargs.clone().unwrap_or_default();
+        let effort = self.reasoning_effort.as_deref().map(str::trim);
+        let off = matches!(effort, Some("none" | "off"));
+        if effort == Some("") {
+            return Err(ApiError::invalid("`reasoning_effort` must not be empty"));
+        }
+        if off && self.enable_thinking == Some(true) {
+            return Err(ApiError::invalid(
+                "`enable_thinking` is true but `reasoning_effort` turns reasoning off",
+            ));
+        }
+        match (effort, self.enable_thinking) {
+            (Some(_), _) if off => {
+                variables.insert("enable_thinking".into(), false.into());
+            }
+            (Some(level), _) => {
+                variables.insert("enable_thinking".into(), true.into());
+                variables.insert("reasoning_effort".into(), level.into());
+            }
+            (None, Some(enabled)) => {
+                variables.insert("enable_thinking".into(), enabled.into());
+            }
+            (None, None) => {}
+        }
+        Ok(variables)
+    }
+
     /// The conversation as plain role/text messages.
     pub fn messages(&self) -> Result<Vec<ChatMessage>, ApiError> {
         if self.messages.is_empty() {
@@ -373,6 +418,7 @@ impl ChatRequest {
                     tool_calls,
                     tool_call_id: m.tool_call_id.clone(),
                     name: m.name.clone(),
+                    reasoning: m.reasoning_content.clone().or_else(|| m.reasoning.clone()),
                 })
             })
             .collect()
@@ -494,8 +540,8 @@ impl ResponseMeta {
         m
     }
 
-    /// The complete (non-streaming) response. `calls` only applies to chat.
-    pub fn full(&self, text: &str, calls: &[ToolCall], finish: &str, usage: Usage) -> Value {
+    /// The complete (non-streaming) response. `reasoning` and `calls` only apply to chat.
+    pub fn full(&self, text: &str, reasoning: &str, calls: &[ToolCall], finish: &str, usage: Usage) -> Value {
         let (object, choice) = match self.endpoint {
             Endpoint::Chat => {
                 let mut message = serde_json::Map::new();
@@ -503,6 +549,9 @@ impl ResponseMeta {
                 // As in the OpenAI API, a message that only calls tools has no content.
                 let content = if text.is_empty() && !calls.is_empty() { Value::Null } else { text.into() };
                 message.insert("content".into(), content);
+                if !reasoning.is_empty() {
+                    message.insert("reasoning_content".into(), reasoning.into());
+                }
                 if !calls.is_empty() {
                     message.insert("tool_calls".into(), response_tool_calls(calls, false));
                 }
@@ -561,6 +610,12 @@ impl ResponseMeta {
         self.chunk(vec![choice], None)
     }
 
+    /// A piece of the model's reasoning (chat only).
+    pub fn reasoning_chunk(&self, text: &str) -> Value {
+        let choice = serde_json::json!({ "index": 0, "delta": { "reasoning_content": text }, "finish_reason": null });
+        self.chunk(vec![choice], None)
+    }
+
     /// Chunk announcing tool calls, each complete with its arguments.
     pub fn tool_calls_chunk(&self, calls: &[ToolCall]) -> Value {
         self.chunk(
@@ -611,6 +666,24 @@ mod tests {
         assert_eq!((p.max_tokens, p.sampler.temperature, p.sampler.seed), (7, 0.0, 5));
         assert_eq!(p.stop, ["END"]);
         assert!(r.options.stream && r.options.include_usage());
+    }
+
+    #[test]
+    fn reasoning_switches_become_template_variables() {
+        let vars = |extra: &str| {
+            chat(&format!(r#"{{"messages":[{{"role":"user","content":"x"}}]{extra}}}"#)).template_variables()
+        };
+        assert!(vars("").unwrap().is_empty());
+        let high = vars(r#","reasoning_effort":"high","chat_template_kwargs":{"preserve_thinking":false}"#).unwrap();
+        assert_eq!(Value::Object(high), serde_json::json!({"enable_thinking": true, "reasoning_effort": "high", "preserve_thinking": false}));
+        for off in [r#","reasoning_effort":"none""#, r#","reasoning_effort":"off","enable_thinking":false"#, r#","enable_thinking":false"#] {
+            assert_eq!(Value::Object(vars(off).unwrap()), serde_json::json!({"enable_thinking": false}), "{off}");
+        }
+        assert!(vars(r#","reasoning_effort":"none","enable_thinking":true"#).is_err());
+        assert!(vars(r#","reasoning_effort":"""#).is_err());
+
+        let r = chat(r#"{"messages":[{"role":"assistant","content":"4","reasoning_content":"2+2"}]}"#);
+        assert_eq!(r.messages().unwrap()[0].reasoning.as_deref(), Some("2+2"));
     }
 
     #[test]
@@ -727,7 +800,7 @@ mod tests {
 
         let meta = ResponseMeta { endpoint: Endpoint::Chat, id: "c".into(), created: 1, model: "m".into() };
         let calls = [ToolCall { id: "call_9".into(), name: "f".into(), arguments: serde_json::json!({"a": 1}) }];
-        let full = meta.full("", &calls, "tool_calls", Usage::new(1, 1, 0));
+        let full = meta.full("", "", &calls, "tool_calls", Usage::new(1, 1, 0));
         let message = &full["choices"][0]["message"];
         assert!(message["content"].is_null());
         assert_eq!(message["tool_calls"][0]["id"], "call_9");
@@ -756,7 +829,11 @@ mod tests {
             created: 5,
             model: "m".into(),
         };
-        let full = meta.full("hi", &[], "stop", Usage::new(3, 2, 1));
+        let full = meta.full("hi", "", &[], "stop", Usage::new(3, 2, 1));
+        assert!(full["choices"][0]["message"].get("reasoning_content").is_none());
+        let thought = meta.full("hi", "hm", &[], "stop", Usage::new(3, 2, 1));
+        assert_eq!(thought["choices"][0]["message"]["reasoning_content"], "hm");
+        assert_eq!(meta.reasoning_chunk("x")["choices"][0]["delta"]["reasoning_content"], "x");
         assert_eq!(full["object"], "chat.completion");
         assert_eq!(full["choices"][0]["message"]["content"], "hi");
         assert_eq!(full["usage"]["total_tokens"], 5);
@@ -773,7 +850,7 @@ mod tests {
             ..meta
         };
         assert!(meta.role_chunk().is_none());
-        assert_eq!(meta.full("t", &[], "stop", Usage::new(1, 1, 0))["choices"][0]["text"], "t");
+        assert_eq!(meta.full("t", "", &[], "stop", Usage::new(1, 1, 0))["choices"][0]["text"], "t");
         assert_eq!(meta.text_chunk("x")["choices"][0]["text"], "x");
     }
 }

@@ -1,0 +1,57 @@
+#version 460
+// Normalises groups of `n` elements, one workgroup per (group, token):
+//   y = x / sqrt(mean(x^2) + eps) * weight      (RMS; weight repeats every `w_len` elements)
+//   y = x / sqrt(sum(x^2) + eps)                 (`l2` set; no weight)
+// Group g of token t starts at x_off + t * x_stride + g * x_group in X and is written to
+// y_off + t * y_stride + g * n in Y. X and Y must be different buffers.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer Input { float x[]; };
+layout(set = 0, binding = 1) readonly buffer Weight { float wt[]; };
+layout(set = 0, binding = 2) writeonly buffer Output { float y[]; };
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint x_off;
+    uint x_stride;
+    uint x_group; // elements between the starts of consecutive groups in X
+    uint y_off;
+    uint y_stride;
+    uint w_len;   // 0: no weight
+    float eps;
+    uint l2;
+} pc;
+
+shared float partial[64];
+shared float scale;
+
+void main() {
+    const uint i = gl_LocalInvocationID.x;
+    const uint g = gl_WorkGroupID.x;
+    const uint tok = gl_WorkGroupID.y;
+    const uint xb = pc.x_off + tok * pc.x_stride + g * pc.x_group;
+    const uint yb = pc.y_off + tok * pc.y_stride + g * pc.n;
+
+    float s = 0.0;
+    for (uint e = i; e < pc.n; e += 64u) {
+        const float v = x[xb + e];
+        s += v * v;
+    }
+    partial[i] = s;
+    barrier();
+
+    if (i == 0u) {
+        float total = 0.0;
+        for (uint k = 0u; k < 64u; k++) {
+            total += partial[k];
+        }
+        scale = 1.0 / sqrt((pc.l2 != 0u ? total : total / float(pc.n)) + pc.eps);
+    }
+    barrier();
+
+    const float sc = scale;
+    for (uint e = i; e < pc.n; e += 64u) {
+        const float w = pc.w_len != 0u ? wt[(g * pc.n + e) % pc.w_len] : 1.0;
+        y[yb + e] = x[xb + e] * sc * w;
+    }
+}

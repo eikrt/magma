@@ -1,0 +1,29 @@
+#version 460
+// dst[tok, g, e] *= f(src[tok, g, e]) for groups of `n` elements, with f = sigmoid, or
+// SiLU when `silu` is set. Groups are contiguous in DST and `s_group` elements apart in SRC.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer Src { float src[]; };
+layout(set = 0, binding = 1) buffer Dst { float dst[]; };
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint n_groups;
+    uint s_off;
+    uint s_stride;
+    uint s_group;
+    uint d_off;
+    uint d_stride;
+    uint silu;
+} pc;
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.n * pc.n_groups) {
+        return;
+    }
+    const uint tok = gl_GlobalInvocationID.y;
+    const float z = src[pc.s_off + tok * pc.s_stride + (idx / pc.n) * pc.s_group + idx % pc.n];
+    const float sig = 1.0 / (1.0 + exp(-z));
+    dst[pc.d_off + tok * pc.d_stride + idx] *= pc.silu != 0u ? z * sig : sig;
+}

@@ -168,6 +168,40 @@ fn q3_k(src: &[u8], dst: &mut [f32]) {
     }
 }
 
+/// The non-linear 4-bit code book shared by IQ4_NL and IQ4_XS.
+const IQ4_VALUES: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+
+/// 16 packed bytes to 32 values: low nibbles first, then high nibbles.
+#[inline]
+fn iq4_half_block(qs: &[u8], scale: f32, y: &mut [f32]) {
+    let (lo, hi) = y.split_at_mut(16);
+    for j in 0..16 {
+        lo[j] = scale * IQ4_VALUES[(qs[j] & 0xF) as usize] as f32;
+        hi[j] = scale * IQ4_VALUES[(qs[j] >> 4) as usize] as f32;
+    }
+}
+
+fn iq4_nl(src: &[u8], dst: &mut [f32]) {
+    for (blk, y) in src.chunks_exact(18).zip(dst.chunks_exact_mut(32)) {
+        iq4_half_block(&blk[2..18], f16_at(blk, 0), y);
+    }
+}
+
+fn iq4_xs(src: &[u8], dst: &mut [f32]) {
+    for (blk, y) in src.chunks_exact(136).zip(dst.chunks_exact_mut(QK_K)) {
+        let d = f16_at(blk, 0);
+        let scales_h = u16::from_le_bytes([blk[2], blk[3]]);
+        let scales_l = &blk[4..8];
+        for (ib, (qs, y)) in blk[8..136].chunks_exact(16).zip(y.chunks_exact_mut(32)).enumerate() {
+            // 6-bit scale: four low bits from `scales_l`, two high bits from `scales_h`.
+            let low = (scales_l[ib / 2] >> (4 * (ib % 2))) & 0xF;
+            let high = ((scales_h >> (2 * ib)) & 3) as u8;
+            let ls = (low | (high << 4)) as i32;
+            iq4_half_block(qs, d * (ls - 32) as f32, y);
+        }
+    }
+}
+
 /// Whether [`dequantize`] can decode this type.
 pub fn is_supported(ty: GgmlType) -> bool {
     matches!(
@@ -182,6 +216,8 @@ pub fn is_supported(ty: GgmlType) -> bool {
             | GgmlType::Q4K
             | GgmlType::Q5K
             | GgmlType::Q6K
+            | GgmlType::IQ4NL
+            | GgmlType::IQ4XS
     )
 }
 
@@ -222,6 +258,8 @@ pub fn dequantize(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<()> {
         GgmlType::Q4K => q4_k(src, dst),
         GgmlType::Q5K => q5_k(src, dst),
         GgmlType::Q6K => q6_k(src, dst),
+        GgmlType::IQ4NL => iq4_nl(src, dst),
+        GgmlType::IQ4XS => iq4_xs(src, dst),
         _ => unreachable!("is_supported covers every decodable type"),
     }
     Ok(())
@@ -233,6 +271,40 @@ mod tests {
 
     fn f16_bytes(v: f32) -> [u8; 2] {
         f16::from_f32(v).to_le_bytes()
+    }
+
+    #[test]
+    fn iq4_blocks_decode() {
+        // IQ4_NL: a scale, then 32 codes into the value table, low nibbles first.
+        let mut block = f16_bytes(0.5).to_vec();
+        block.extend((0..16u8).map(|j| j | ((15 - j) << 4)));
+        let mut out = [0f32; 32];
+        dequantize(GgmlType::IQ4NL, &block, &mut out).unwrap();
+        for j in 0..16 {
+            assert_eq!(out[j], 0.5 * IQ4_VALUES[j] as f32, "low nibble {j}");
+            assert_eq!(out[16 + j], 0.5 * IQ4_VALUES[15 - j] as f32, "high nibble {j}");
+        }
+
+        // IQ4_XS: eight sub-blocks, each with a 6-bit scale (offset by 32) split over
+        // `scales_l` (low four bits) and `scales_h` (high two).
+        let scales: [u8; 8] = [0, 31, 32, 33, 63, 16, 48, 40];
+        let mut block = f16_bytes(2.0).to_vec();
+        let high = scales.iter().enumerate().fold(0u16, |h, (ib, &s)| h | (((s >> 4) as u16) << (2 * ib)));
+        block.extend(high.to_le_bytes());
+        block.extend(scales.chunks(2).map(|pair| (pair[0] & 0xF) | ((pair[1] & 0xF) << 4)));
+        for ib in 0..8u8 {
+            block.extend((0..16u8).map(|j| ((j + ib) & 0xF) | (j << 4)));
+        }
+        assert_eq!(block.len(), 136);
+        let mut out = [0f32; 256];
+        dequantize(GgmlType::IQ4XS, &block, &mut out).unwrap();
+        for (ib, &s) in scales.iter().enumerate() {
+            let scale = 2.0 * (s as f32 - 32.0);
+            for j in 0..16 {
+                assert_eq!(out[ib * 32 + j], scale * IQ4_VALUES[(j + ib) & 0xF] as f32, "sub-block {ib} low {j}");
+                assert_eq!(out[ib * 32 + 16 + j], scale * IQ4_VALUES[j] as f32, "sub-block {ib} high {j}");
+            }
+        }
     }
 
     #[test]

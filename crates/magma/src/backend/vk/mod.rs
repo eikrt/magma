@@ -11,15 +11,18 @@ use rayon::prelude::*;
 use crate::backend::cpu::ops;
 use crate::backend::{Backend, check_eval_args};
 use crate::error::{Error, Result};
-use crate::model::{Linear, Model};
+use crate::model::{Ffn, Linear, Mixer, Model, Pre};
 use crate::tokenizer::TokenId;
 
 pub use buffer::{Buffer, Placement};
 pub use device::{Gpu, GpuOptions};
-pub use kernel::{Heads, Kernels, Recorder, Rows, Runner, Uploader, Weight};
+pub use kernel::{DeltaHeads, Heads, Kernels, Recorder, Rows, Runner, Uploader, Weight};
 
 /// Tokens evaluated per submission during prompt processing.
 const MAX_BATCH: usize = 32;
+
+/// Saved recurrent states kept for going back to an earlier position.
+const MAX_CHECKPOINTS: usize = 3;
 
 /// `[position][pair][cos, sin]` rotation table, scaled by `scale`.
 pub fn rope_table(rope: &ops::Rope, n_positions: usize) -> Vec<f32> {
@@ -42,18 +45,46 @@ struct Part {
     column: usize,
 }
 
+/// What mixes information between positions in a block.
+enum MixerState {
+    Attention {
+        /// Fills `[q | k | v]`, where with `gated` each query head is `[query | gate]`.
+        qkv: Vec<Part>,
+        /// The output is multiplied by the sigmoid of the gates.
+        gated: bool,
+        /// Per-head norm weights of queries and keys.
+        q_norm: Option<Buffer>,
+        k_norm: Option<Buffer>,
+        output: Part,
+        /// `[n_ctx, kv_dim]`
+        k: Buffer,
+        v: Buffer,
+    },
+    Delta {
+        /// Fills `[q | k | v | z]`.
+        qkvz: Vec<Part>,
+        /// Fills `[beta | alpha]`.
+        beta_alpha: Vec<Part>,
+        /// `[kernel, conv_dim]` taps of the convolution over `[q | k | v]`.
+        conv: Buffer,
+        /// `[decay bias | decay rate]`, one of each per value head.
+        rates: Buffer,
+        /// `[head_dim]`
+        norm: Buffer,
+        output: Part,
+        /// Where this layer's state starts in the recurrent buffer, in elements: the
+        /// memories of the value heads, then the convolution's history.
+        state: usize,
+    },
+}
+
 struct Layer {
     attn_norm: Buffer,
-    /// Fills `[q | k | v]`.
-    qkv: Vec<Part>,
-    attn_output: Part,
+    mixer: MixerState,
     ffn_norm: Buffer,
     /// Fills `[gate | up]`.
     gate_up: Vec<Part>,
     ffn_down: Part,
-    /// `[n_ctx, kv_dim]`
-    k: Buffer,
-    v: Buffer,
 }
 
 /// Activation buffers, each sized for `MAX_BATCH` tokens.
@@ -64,15 +95,57 @@ struct Scratch {
     x: Buffer,
     /// Normalised activations `[n_embd]`.
     h: Buffer,
+    /// Projections of the mixer: `[q | k | v]` or `[q | k | v | z]`.
     qkv: Buffer,
+    /// Queries and keys after their norm, before rotation.
+    normed: Buffer,
     q: Buffer,
+    /// Output of the mixer before its output projection.
     attn: Buffer,
+    /// Delta layers: `[beta | alpha]`, `[q | k | v]` after the convolution, normalised
+    /// `[q | k]`, and what was read from the memories.
+    beta_alpha: Buffer,
+    conv: Buffer,
+    qk: Buffer,
+    read: Buffer,
     up: Buffer,
     act: Buffer,
     /// Attention scores `[n_head, n_ctx]` per token.
     scores: Buffer,
     /// Host-visible logits `[n_vocab]`.
     logits: Buffer,
+}
+
+/// The state of all recurrent layers, which cannot be cut back to an earlier position the
+/// way a key/value cache can: it is saved at chosen positions instead.
+struct Recurrent {
+    /// Empty (one element) for models without recurrent layers.
+    state: Buffer,
+    /// Elements in use.
+    len: usize,
+    /// `(position, state there)`, oldest first.
+    checkpoints: Vec<(usize, Buffer)>,
+    /// A change of `state` to make before the next evaluation.
+    pending: Option<Restore>,
+}
+
+#[derive(Clone, Copy)]
+enum Restore {
+    /// To the state before the first token.
+    Zero,
+    /// To the checkpoint with this index.
+    Checkpoint(usize),
+}
+
+impl Recurrent {
+    fn restore(&self, rec: &Recorder<'_>) {
+        let bytes = self.len as u64 * 4;
+        match self.pending {
+            None => {}
+            Some(Restore::Zero) => rec.zero(&self.state, 0, bytes),
+            Some(Restore::Checkpoint(i)) => rec.copy(&self.checkpoints[i].1, 0, &self.state, 0, bytes),
+        }
+    }
 }
 
 pub struct VkBackend {
@@ -85,6 +158,7 @@ pub struct VkBackend {
     output: Part,
     rope_table: Buffer,
     scratch: Scratch,
+    recurrent: Recurrent,
     gpu: Arc<Gpu>,
     model: Arc<Model>,
     n_ctx: usize,
@@ -92,15 +166,40 @@ pub struct VkBackend {
     device_bytes: u64,
 }
 
+fn unsupported(what: &str) -> Error {
+    Error::Unsupported(format!("{what} on the Vulkan backend (use the CPU backend)"))
+}
+
 impl VkBackend {
     pub fn new(model: Arc<Model>, n_ctx: usize, options: &GpuOptions) -> Result<Self> {
-        let gpu = Arc::new(Gpu::new(options)?);
         let c = &model.config;
+        // Refuse what cannot run before touching the device.
+        let Pre::Norm(output_norm) = &model.tensors.output_pre else {
+            return Err(unsupported("this model's output head"));
+        };
+        for l in &model.tensors.layers {
+            let plain = l.ple.is_none()
+                && matches!(l.attn_pre, Pre::Norm(_))
+                && matches!(l.ffn_pre, Pre::Norm(_))
+                && matches!(l.ffn, Ffn::Dense { .. });
+            let mixer = match &l.mixer {
+                // Gated queries are unpacked by their norm.
+                Mixer::Attention(a) => a.indexer.is_none() && (!a.gated || a.q_norm.is_some()),
+                Mixer::Delta(_) => c.delta.is_some(),
+            };
+            if !plain || !mixer {
+                return Err(unsupported("this model's layers"));
+            }
+        }
+        let delta = c.delta.as_ref();
+
+        let gpu = Arc::new(Gpu::new(options)?);
         let n_ctx = n_ctx.clamp(1, c.n_ctx_train);
         let (q_dim, kv_dim) = (c.q_dim(), c.kv_dim());
 
         // The kernels read activations four at a time and mix attention values in groups.
-        if c.n_embd % 4 != 0 || c.n_ff % 4 != 0 || c.head_dim % Kernels::ATTN_DIMS_PER_GROUP != 0 {
+        let delta_widths = delta.map_or(true, |d| d.head_dim % 4 == 0);
+        if c.n_embd % 4 != 0 || c.n_ff % 4 != 0 || c.head_dim % Kernels::ATTN_DIMS_PER_GROUP != 0 || !delta_widths {
             return Err(Error::Unsupported(format!(
                 "the Vulkan backend needs layer widths that are multiples of 4 and a head dimension \
                  that is a multiple of {} (model has n_embd {}, n_ff {}, head_dim {})",
@@ -142,36 +241,103 @@ impl VkBackend {
                 column,
             })
         };
-        let mut parts = Vec::with_capacity(c.n_layer);
+        let device = |elems: usize| -> Result<Buffer> {
+            let b = Buffer::new(&gpu, elems.max(1) as u64 * 4, Placement::Device)?;
+            device_bytes.set(device_bytes.get() + b.size());
+            Ok(b)
+        };
+
+        let mut layers = Vec::with_capacity(c.n_layer);
+        let mut recurrent_len = 0;
         for l in &model.tensors.layers {
             let mut group = |layers: Vec<(&Linear, usize)>| -> Result<Vec<Part>> {
                 layers.into_iter().map(|(l, column)| part(l, column)).collect()
             };
-            let qkv = group(l.qkv_parts())?;
-            let gate_up = group(l.gate_up_parts())?;
-            parts.push((qkv, part(&l.attn_output, 0)?, gate_up, part(&l.ffn_down, 0)?));
+            let mixer = match &l.mixer {
+                Mixer::Attention(a) => MixerState::Attention {
+                    qkv: group(a.qkv_parts())?,
+                    gated: a.gated,
+                    q_norm: None,
+                    k_norm: None,
+                    output: group(vec![(&a.output, 0)])?.remove(0),
+                    k: device(n_ctx * kv_dim)?,
+                    v: device(n_ctx * kv_dim)?,
+                },
+                Mixer::Delta(t) => {
+                    let d = delta.expect("checked above");
+                    let state = recurrent_len;
+                    recurrent_len += d.state_len() + (d.conv_kernel - 1) * d.conv_dim();
+                    MixerState::Delta {
+                        qkvz: group(t.qkvz_parts())?,
+                        beta_alpha: group(t.beta_alpha_parts())?,
+                        conv: Buffer::new(&gpu, 4, Placement::Device)?,
+                        rates: Buffer::new(&gpu, 4, Placement::Device)?,
+                        norm: Buffer::new(&gpu, 4, Placement::Device)?,
+                        output: group(vec![(&t.output, 0)])?.remove(0),
+                        state,
+                    }
+                }
+            };
+            let Ffn::Dense { proj, down } = &l.ffn else {
+                unreachable!("checked above");
+            };
+            let gate_up = group(proj.parts())?;
+            let ffn_down = part(down, 0)?;
+            layers.push((mixer, gate_up, ffn_down));
         }
         let output = part(&model.tensors.output, 0)?;
 
-        let device = |elems: usize| -> Result<Buffer> {
-            let b = Buffer::new(&gpu, elems as u64 * 4, Placement::Device)?;
+        // Small tensors that are read as plain numbers.
+        let mut small = |data: &[f32]| -> Result<Buffer> {
+            let b = uploader.buffer_f32(&gpu, &mut runner, data)?;
             device_bytes.set(device_bytes.get() + b.size());
             Ok(b)
         };
-        let mut layers = Vec::with_capacity(c.n_layer);
-        for (l, (qkv, attn_output, gate_up, ffn_down)) in model.tensors.layers.iter().zip(parts) {
-            layers.push(Layer {
-                attn_norm: uploader.buffer_f32(&gpu, &mut runner, &model.tensor_f32(&l.attn_norm)?)?,
-                qkv,
-                attn_output,
-                ffn_norm: uploader.buffer_f32(&gpu, &mut runner, &model.tensor_f32(&l.ffn_norm)?)?,
+        let mut built = Vec::with_capacity(c.n_layer);
+        for (l, (mut mixer, gate_up, ffn_down)) in model.tensors.layers.iter().zip(layers) {
+            let (Pre::Norm(attn_norm), Pre::Norm(ffn_norm)) = (&l.attn_pre, &l.ffn_pre) else {
+                unreachable!("checked above");
+            };
+            match (&l.mixer, &mut mixer) {
+                (Mixer::Attention(a), MixerState::Attention { q_norm, k_norm, .. }) => {
+                    for (tensor, slot) in [(&a.q_norm, q_norm), (&a.k_norm, k_norm)] {
+                        if let Some(t) = tensor {
+                            let w = model.tensor_f32(t)?;
+                            if w.len() != c.head_dim {
+                                return Err(Error::InvalidModel(format!("tensor `{}`: unexpected size", t.name)));
+                            }
+                            *slot = Some(small(&w)?);
+                        }
+                    }
+                }
+                (Mixer::Delta(t), MixerState::Delta { conv, rates, norm, .. }) => {
+                    let d = delta.expect("checked above");
+                    let taps = model.tensor_f32(&t.conv)?;
+                    let mut both = model.tensor_f32(&t.dt_bias)?;
+                    both.extend(model.tensor_f32(&t.a)?);
+                    let weight = model.tensor_f32(&t.norm)?;
+                    if taps.len() != d.conv_kernel * d.conv_dim() || both.len() != 2 * d.n_v_heads || weight.len() != d.head_dim {
+                        return Err(Error::InvalidModel(format!(
+                            "the tensors around `{}` do not have the sizes the model's parameters call for",
+                            t.conv.name
+                        )));
+                    }
+                    *conv = small(&taps)?;
+                    *rates = small(&both)?;
+                    *norm = small(&weight)?;
+                }
+                _ => unreachable!("built from the same layer"),
+            }
+            built.push(Layer {
+                attn_norm: small(&model.tensor_f32(attn_norm)?)?,
+                mixer,
+                ffn_norm: small(&model.tensor_f32(ffn_norm)?)?,
                 gate_up,
                 ffn_down,
-                k: device(n_ctx * kv_dim)?,
-                v: device(n_ctx * kv_dim)?,
             });
         }
-        let output_norm = uploader.buffer_f32(&gpu, &mut runner, &model.tensor_f32(&model.tensors.output_norm)?)?;
+        let layers = built;
+        let output_norm = small(&model.tensor_f32(output_norm)?)?;
 
         let rope = ops::Rope::new(
             c.rope.kind,
@@ -181,22 +347,35 @@ impl VkBackend {
             c.rope.attn_factor,
             &model.rope_factors(n_ctx)?,
         );
-        let table = rope_table(&rope, n_ctx);
-        let rope_table = uploader.buffer_f32(&gpu, &mut runner, &table)?;
-        device_bytes.set(device_bytes.get() + rope_table.size());
+        let rope_table = small(&rope_table(&rope, n_ctx))?;
 
         let b = MAX_BATCH;
+        // Widths of the delta layers' activations; nothing without such layers.
+        let (key_dim, value_dim, conv_dim, n_v) =
+            delta.map_or((0, 0, 0, 0), |d| (d.key_dim(), d.value_dim(), d.conv_dim(), d.n_v_heads));
         let scratch = Scratch {
             embd: Buffer::new(&gpu, (b * c.n_embd) as u64 * 4, Placement::Host)?,
             x: device(b * c.n_embd)?,
             h: device(b * c.n_embd)?,
-            qkv: device(b * (q_dim + 2 * kv_dim))?,
+            qkv: device(b * (2 * q_dim + 2 * kv_dim).max(conv_dim + value_dim))?,
+            normed: device(b * q_dim.max(kv_dim))?,
             q: device(b * q_dim)?,
-            attn: device(b * q_dim)?,
+            attn: device(b * q_dim.max(value_dim))?,
+            beta_alpha: device(b * 2 * n_v)?,
+            conv: device(b * conv_dim)?,
+            qk: device(b * 2 * key_dim)?,
+            read: device(b * value_dim)?,
             up: device(b * 2 * c.n_ff)?,
             act: device(b * c.n_ff)?,
             scores: device(b * c.n_head * n_ctx)?,
             logits: Buffer::new(&gpu, c.n_vocab as u64 * 4, Placement::Host)?,
+        };
+        let recurrent = Recurrent {
+            state: device(recurrent_len)?,
+            len: recurrent_len,
+            checkpoints: Vec::new(),
+            // Fresh video memory holds anything.
+            pending: Some(Restore::Zero),
         };
 
         Ok(Self {
@@ -207,6 +386,7 @@ impl VkBackend {
             output,
             rope_table,
             scratch,
+            recurrent,
             gpu,
             model,
             n_ctx,
@@ -229,7 +409,8 @@ impl VkBackend {
         self.runner.profile()
     }
 
-    /// Video memory held by weights, caches and activations, in bytes.
+    /// Video memory held by weights, caches and activations, in bytes (saved recurrent
+    /// states come on top).
     pub fn device_bytes(&self) -> u64 {
         self.device_bytes
     }
@@ -246,13 +427,12 @@ impl Backend for VkBackend {
                 "{n} tokens exceed the batch limit of {MAX_BATCH}"
             )));
         }
-        let (n_embd, q_dim, kv_dim) = (c.n_embd, c.q_dim(), c.kv_dim());
-        let qkv_dim = q_dim + 2 * kv_dim;
+        let (n_embd, q_dim, kv_dim, head_dim) = (c.n_embd, c.q_dim(), c.kv_dim(), c.head_dim);
         let n_past = self.n_past;
         let heads = Heads {
             n_head: c.n_head,
             n_head_kv: c.n_head_kv,
-            head_dim: c.head_dim,
+            head_dim,
         };
 
         let embd = ops::embed(model, &model.tensors.token_embd, tokens)?;
@@ -261,9 +441,11 @@ impl Backend for VkBackend {
         let (k, s) = (&self.kernels, &self.scratch);
         let (layers, rope_table, output_norm, output) =
             (&self.layers, &self.rope_table, &self.output_norm, &self.output);
+        let recurrent = &self.recurrent;
         let n_ctx = self.n_ctx;
         let kind = c.rope.kind;
         self.runner.run(|rec| {
+            recurrent.restore(rec);
             rec.copy(&s.embd, 0, &s.x, 0, (n * n_embd) as u64 * 4);
             let x = Rows::new(&s.x, 0, n_embd);
             let h = Rows::new(&s.h, 0, n_embd);
@@ -277,22 +459,94 @@ impl Backend for VkBackend {
             };
 
             for l in layers {
-                // Self-attention.
                 k.rms_norm(rec, x, &l.attn_norm, h, n_embd, n, c.norm_eps);
-                for p in &l.qkv {
-                    linear(p, h, &s.qkv, qkv_dim, n, false);
+                match &l.mixer {
+                    MixerState::Attention {
+                        qkv,
+                        gated,
+                        q_norm,
+                        k_norm,
+                        output,
+                        k: keys,
+                        v: values,
+                    } => {
+                        // With gates, each query head is followed by its gates.
+                        let q_head = if *gated { 2 * head_dim } else { head_dim };
+                        let q_width = c.n_head * q_head;
+                        let width = q_width + 2 * kv_dim;
+                        for p in qkv {
+                            linear(p, h, &s.qkv, width, n, false);
+                        }
+                        let rot = c.rope.n_rot;
+
+                        let mut q = Rows::new(&s.qkv, 0, width);
+                        if let Some(w) = q_norm {
+                            let normed = Rows::new(&s.normed, 0, q_dim);
+                            k.norm_groups(rec, q, q_head, Some(w), normed, head_dim, c.n_head, n, c.norm_eps);
+                            q = normed;
+                        }
+                        k.rope(rec, q, rope_table, Rows::new(&s.q, 0, q_dim), c.n_head, head_dim, rot, kind, n_past, n);
+
+                        let mut key = Rows::new(&s.qkv, q_width, width);
+                        if let Some(w) = k_norm {
+                            let normed = Rows::new(&s.normed, 0, kv_dim);
+                            k.norm_groups(rec, key, head_dim, Some(w), normed, head_dim, c.n_head_kv, n, c.norm_eps);
+                            key = normed;
+                        }
+                        let cached = Rows::new(keys, n_past * kv_dim, kv_dim);
+                        k.rope(rec, key, rope_table, cached, c.n_head_kv, head_dim, rot, kind, n_past, n);
+
+                        let value = Rows::new(&s.qkv, q_width + kv_dim, width);
+                        let cached = Rows::new(values, n_past * kv_dim, kv_dim);
+                        k.rope(rec, value, rope_table, cached, c.n_head_kv, head_dim, 0, kind, n_past, n);
+
+                        k.attention(rec, &s.q, keys, values, &s.scores, n_ctx, &s.attn, heads, n_past, n);
+                        let attn = Rows::new(&s.attn, 0, q_dim);
+                        if *gated {
+                            let gates = Rows::new(&s.qkv, head_dim, width);
+                            k.gate(rec, gates, q_head, attn, head_dim, c.n_head, n, false);
+                        }
+                        linear(output, attn, &s.x, n_embd, n, true);
+                    }
+                    MixerState::Delta {
+                        qkvz,
+                        beta_alpha,
+                        conv,
+                        rates,
+                        norm,
+                        output,
+                        state,
+                    } => {
+                        let d = c.delta.as_ref().expect("delta layers imply their parameters");
+                        let (dim, n_k, n_v) = (d.head_dim, d.n_k_heads, d.n_v_heads);
+                        let (key_dim, value_dim, conv_dim) = (d.key_dim(), d.value_dim(), d.conv_dim());
+                        let width = conv_dim + value_dim;
+                        for p in qkvz {
+                            linear(p, h, &s.qkv, width, n, false);
+                        }
+                        for p in beta_alpha {
+                            linear(p, h, &s.beta_alpha, 2 * n_v, n, false);
+                        }
+
+                        // Queries, keys and values first pass a short causal convolution.
+                        let history = state + d.state_len();
+                        let mixed = Rows::new(&s.conv, 0, conv_dim);
+                        let input = Rows::new(&s.qkv, 0, width);
+                        k.causal_conv(rec, &recurrent.state, history, input, conv, mixed, conv_dim, d.conv_kernel, n, true);
+                        let qk = Rows::new(&s.qk, 0, 2 * key_dim);
+                        k.norm_groups(rec, mixed, dim, None, qk, dim, 2 * n_k, n, c.norm_eps);
+
+                        let value = Rows::new(&s.conv, 2 * key_dim, conv_dim);
+                        let geometry = DeltaHeads { dim, n_k, n_v };
+                        k.delta(rec, &recurrent.state, *state, &s.qk, value, &s.beta_alpha, rates, &s.read, geometry, n);
+
+                        // Normalise each head's output and gate it with `z`.
+                        let out = Rows::new(&s.attn, 0, value_dim);
+                        k.norm_groups(rec, Rows::new(&s.read, 0, value_dim), dim, Some(norm), out, dim, n_v, n, c.norm_eps);
+                        k.gate(rec, Rows::new(&s.qkv, conv_dim, width), dim, out, dim, n_v, n, !d.sigmoid_gate);
+                        linear(output, out, &s.x, n_embd, n, true);
+                    }
                 }
-                let q = Rows::new(&s.qkv, 0, qkv_dim);
-                let key = Rows::new(&s.qkv, q_dim, qkv_dim);
-                let value = Rows::new(&s.qkv, q_dim + kv_dim, qkv_dim);
-                let rot = c.rope.n_rot;
-                k.rope(rec, q, rope_table, Rows::new(&s.q, 0, q_dim), c.n_head, c.head_dim, rot, kind, n_past, n);
-                let cached = Rows::new(&l.k, n_past * kv_dim, kv_dim);
-                k.rope(rec, key, rope_table, cached, c.n_head_kv, c.head_dim, rot, kind, n_past, n);
-                let cached = Rows::new(&l.v, n_past * kv_dim, kv_dim);
-                k.rope(rec, value, rope_table, cached, c.n_head_kv, c.head_dim, 0, kind, n_past, n);
-                k.attention(rec, &s.q, &l.k, &l.v, &s.scores, n_ctx, &s.attn, heads, n_past, n);
-                linear(&l.attn_output, Rows::new(&s.attn, 0, q_dim), &s.x, n_embd, n, true);
 
                 // Feed-forward.
                 k.rms_norm(rec, x, &l.ffn_norm, h, n_embd, n, c.norm_eps);
@@ -308,6 +562,7 @@ impl Backend for VkBackend {
             linear(output, h, &s.logits, c.n_vocab, 1, false);
         })?;
 
+        self.recurrent.pending = None;
         self.n_past += n;
         Ok(self.scratch.logits.read_f32(0, c.n_vocab))
     }
@@ -321,7 +576,59 @@ impl Backend for VkBackend {
     }
 
     fn truncate(&mut self, n: usize) {
-        self.n_past = self.n_past.min(n);
+        if n >= self.n_past {
+            return;
+        }
+        if !self.model.config.is_recurrent() {
+            self.n_past = n;
+            return;
+        }
+        // The recurrent state exists only for the positions it was saved at: go back to the
+        // latest of those, or to the start. The state itself changes with the next
+        // evaluation.
+        let r = &mut self.recurrent;
+        r.checkpoints.retain(|(at, _)| *at <= n);
+        match r.checkpoints.len().checked_sub(1) {
+            Some(last) => {
+                self.n_past = r.checkpoints[last].0;
+                r.pending = Some(Restore::Checkpoint(last));
+            }
+            None => {
+                self.n_past = 0;
+                r.pending = Some(Restore::Zero);
+            }
+        }
+    }
+
+    fn checkpoint(&mut self) {
+        if !self.model.config.is_recurrent() || self.n_past == 0 {
+            return;
+        }
+        let n_past = self.n_past;
+        let r = &mut self.recurrent;
+        // A state that is still to be restored is one of the checkpoints already, at this
+        // very position.
+        if r.pending.is_some() {
+            return;
+        }
+        r.checkpoints.retain(|(at, _)| *at < n_past);
+        // Reuse the oldest checkpoint's memory once there are enough of them.
+        let buffer = if r.checkpoints.len() >= MAX_CHECKPOINTS {
+            Ok(r.checkpoints.remove(0).1)
+        } else {
+            Buffer::new(&self.gpu, r.len.max(1) as u64 * 4, Placement::Device)
+        };
+        // Without video memory to spare there is no checkpoint; going back then costs a
+        // re-evaluation from an earlier one.
+        let Ok(buffer) = buffer else { return };
+        let (state, bytes) = (&r.state, r.len as u64 * 4);
+        if self.runner.run(|rec| rec.copy(state, 0, &buffer, 0, bytes)).is_ok() {
+            r.checkpoints.push((n_past, buffer));
+        }
+    }
+
+    fn keeps_checkpoints(&self) -> bool {
+        self.model.config.is_recurrent()
     }
 
     fn max_batch(&self) -> usize {

@@ -1,0 +1,64 @@
+#version 460
+// The gated delta rule. Every value head keeps a [dim, dim] memory whose row j maps a key
+// to component j of its value. For each token in turn the memory decays, is corrected
+// towards storing the token's value under its key, and is read with its query:
+//   S *= decay;  S[j] += k * beta * (v[j] - S[j] . k);  out[j] = S[j] . q / sqrt(dim)
+// with beta = sigmoid(b) and decay = exp(softplus(alpha + dt_bias) * a).
+// Rows are independent: one invocation per (row, value head) walks the tokens.
+// Memories, queries and keys are read four elements at a time: `dim` and `s_off` are
+// multiples of four.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) buffer State { vec4 state[]; };           // from s_off: [n_v][dim][dim]
+layout(set = 0, binding = 1) readonly buffer QK { vec4 qk[]; };        // [tok][q heads | k heads]
+layout(set = 0, binding = 2) readonly buffer V { float val[]; };       // [tok] rows of value heads
+layout(set = 0, binding = 3) readonly buffer BetaAlpha { float ba[]; }; // [tok][beta | alpha]
+layout(set = 0, binding = 4) readonly buffer Rates { float rates[]; }; // [dt_bias | a]
+layout(set = 0, binding = 5) writeonly buffer Output { float outp[]; }; // [tok][n_v * dim]
+
+layout(push_constant) uniform Params {
+    uint dim;
+    uint n_k;
+    uint n_v;
+    uint n_tok;
+    uint s_off;
+    uint v_off;
+    uint v_stride;
+    float scale;
+} pc;
+
+void main() {
+    const uint j = gl_GlobalInvocationID.x;
+    if (j >= pc.dim) {
+        return;
+    }
+    const uint vh = gl_GlobalInvocationID.y;
+    // Value heads share the key heads in turn.
+    const uint kh = vh % pc.n_k;
+    const uint d4 = pc.dim / 4u;
+    const uint row = pc.s_off / 4u + (vh * pc.dim + j) * d4;
+    const uint qk_stride = 2u * pc.n_k * d4;
+
+    for (uint t = 0u; t < pc.n_tok; t++) {
+        const uint qb = t * qk_stride + kh * d4;
+        const uint kb = qb + pc.n_k * d4;
+        const float beta = 1.0 / (1.0 + exp(-ba[t * 2u * pc.n_v + vh]));
+        const float x = ba[t * 2u * pc.n_v + pc.n_v + vh] + rates[vh];
+        const float soft = x > 20.0 ? x : log(1.0 + exp(x));
+        const float decay = exp(soft * rates[pc.n_v + vh]);
+
+        vec4 sk = vec4(0.0);
+        for (uint e = 0u; e < d4; e++) {
+            sk += state[row + e] * qk[kb + e];
+        }
+        const float stored = decay * dot(sk, vec4(1.0));
+        const float delta = (val[pc.v_off + t * pc.v_stride + vh * pc.dim + j] - stored) * beta;
+        vec4 sq = vec4(0.0);
+        for (uint e = 0u; e < d4; e++) {
+            const vec4 s = state[row + e] * decay + qk[kb + e] * delta;
+            state[row + e] = s;
+            sq += s * qk[qb + e];
+        }
+        outp[(t * pc.n_v + vh) * pc.dim + j] = dot(sq, vec4(1.0)) * pc.scale;
+    }
+}

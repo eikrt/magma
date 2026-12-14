@@ -19,13 +19,15 @@ pub enum GgmlType {
     Q5K,
     Q6K,
     Q8K,
+    IQ4NL,
+    IQ4XS,
     I8,
     I16,
     I32,
     I64,
     F64,
     BF16,
-    /// A type id this runtime does not know the layout of (IQ*, TQ*, future types).
+    /// A type id this runtime does not know the layout of (most IQ*, TQ*, future types).
     Unknown(u32),
 }
 
@@ -46,6 +48,8 @@ impl GgmlType {
             13 => Self::Q5K,
             14 => Self::Q6K,
             15 => Self::Q8K,
+            20 => Self::IQ4NL,
+            23 => Self::IQ4XS,
             24 => Self::I8,
             25 => Self::I16,
             26 => Self::I32,
@@ -75,6 +79,8 @@ impl GgmlType {
             Self::Q5K => (256, 176),
             Self::Q6K => (256, 210),
             Self::Q8K => (256, 292),
+            Self::IQ4NL => (32, 18),
+            Self::IQ4XS => (256, 136),
             Self::Unknown(_) => return None,
         })
     }
@@ -106,6 +112,8 @@ impl fmt::Display for GgmlType {
             Self::Q5K => "Q5_K",
             Self::Q6K => "Q6_K",
             Self::Q8K => "Q8_K",
+            Self::IQ4NL => "IQ4_NL",
+            Self::IQ4XS => "IQ4_XS",
             Self::I8 => "I8",
             Self::I16 => "I16",
             Self::I32 => "I32",

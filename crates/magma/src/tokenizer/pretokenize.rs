@@ -17,7 +17,7 @@ const LLAMA3: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{
 /// Qwen 2 family: like Llama 3 but every digit is its own word.
 const QWEN2: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
-/// Qwen 3.5: Qwen 2 with combining marks attached to letters.
+/// Qwen 3.5 and Qwen 4: Qwen 2 with combining marks attached to letters.
 const QWEN35: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 pub struct PreTokenizer {
@@ -35,11 +35,11 @@ impl PreTokenizer {
             "gpt-4o" | "llama4" => (GPT4O, false),
             "llama3" | "llama-v3" | "llama-bpe" => (LLAMA3, true),
             "qwen2" | "deepseek-r1-qwen" => (QWEN2, false),
-            "qwen35" => (QWEN35, false),
+            "qwen35" | "qwen4" => (QWEN35, false),
             other => {
                 return Err(Error::Unsupported(format!(
                     "pre-tokenizer `{other}` (supported: default, gpt-2, gpt-4o, llama4, llama3, \
-                     llama-v3, llama-bpe, qwen2, deepseek-r1-qwen, qwen35)"
+                     llama-v3, llama-bpe, qwen2, deepseek-r1-qwen, qwen35, qwen4)"
                 )));
             }
         };

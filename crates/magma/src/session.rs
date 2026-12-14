@@ -121,22 +121,34 @@ impl Session {
             .take_while(|(a, b)| a == b)
             .count();
         // At least the last token must be evaluated to obtain logits.
-        let keep = common.min(prompt.len() - 1);
-        self.truncate(keep);
+        // The backend may have to go back further than asked.
+        let keep = self.truncate(common.min(prompt.len() - 1));
 
+        // A backend that can only go back to saved positions saves the one before the last
+        // token: the next prompt usually repeats this one or continues it, and either way
+        // evaluation resumes there.
+        let rest = &prompt[keep..];
+        let (head, last) = rest.split_at(rest.len() - usize::from(self.backend.keeps_checkpoints()));
         let mut logits = Vec::new();
-        for chunk in prompt[keep..].chunks(self.backend.max_batch().max(1)) {
+        for chunk in head.chunks(self.backend.max_batch().max(1)) {
             if !keep_going() {
                 return Ok(None);
             }
             logits = self.eval(chunk)?;
         }
+        if !last.is_empty() {
+            self.backend.checkpoint();
+            logits = self.eval(last)?;
+        }
         Ok(Some((logits, keep)))
     }
 
-    fn truncate(&mut self, n: usize) {
+    /// Cut the cache back to at most `n` tokens; returns how many remain.
+    fn truncate(&mut self, n: usize) -> usize {
         self.backend.truncate(n);
-        self.tokens.truncate(n);
+        let kept = self.backend.n_past().min(n);
+        self.tokens.truncate(kept);
+        kept
     }
 
     fn eval(&mut self, tokens: &[TokenId]) -> Result<Vec<f32>> {
@@ -391,6 +403,68 @@ mod tests {
             ..Default::default()
         })
         .unwrap()
+    }
+
+    /// A backend that, like a model with recurrent layers, can only go back to positions
+    /// it saved.
+    #[derive(Default)]
+    struct Saving {
+        n_past: usize,
+        saved: Vec<usize>,
+        evals: Vec<usize>,
+    }
+
+    impl Backend for Saving {
+        fn eval(&mut self, tokens: &[TokenId]) -> Result<Vec<f32>> {
+            self.n_past += tokens.len();
+            self.evals.push(tokens.len());
+            Ok(vec![0.0; 50])
+        }
+        fn n_past(&self) -> usize {
+            self.n_past
+        }
+        fn n_ctx(&self) -> usize {
+            100
+        }
+        fn truncate(&mut self, n: usize) {
+            if n < self.n_past {
+                self.saved.retain(|&at| at <= n);
+                self.n_past = self.saved.last().copied().unwrap_or(0);
+            }
+        }
+        fn checkpoint(&mut self) {
+            self.saved.retain(|&at| at < self.n_past);
+            self.saved.push(self.n_past);
+        }
+        fn keeps_checkpoints(&self) -> bool {
+            true
+        }
+        fn max_batch(&self) -> usize {
+            4
+        }
+        fn name(&self) -> &'static str {
+            "saving"
+        }
+    }
+
+    #[test]
+    fn prime_resumes_from_saved_positions() {
+        let mut s = Session::new(Box::<Saving>::default());
+        let first: Vec<TokenId> = (1..=6).collect();
+        assert_eq!(s.prime(&first).unwrap().1, 0);
+
+        // The same prompt again: only its last token is evaluated.
+        assert_eq!(s.prime(&first).unwrap().1, 5);
+        // A longer one continues where the cache ends: nothing has to be taken back.
+        let longer: Vec<TokenId> = (1..=9).collect();
+        assert_eq!(s.prime(&longer).unwrap().1, 6);
+        assert_eq!(s.tokens(), longer);
+        // Diverging between two saved positions goes back to the earlier one...
+        assert_eq!(s.prime(&[1, 2, 3, 4, 5, 6, 7, 40, 41]).unwrap().1, 5);
+        // ...and before all of them, to the start.
+        assert_eq!(s.prime(&[1, 2, 3, 30]).unwrap().1, 0);
+        assert_eq!(s.tokens(), [1, 2, 3, 30]);
+        assert_eq!(s.backend().n_past(), 4);
     }
 
     /// A backend with the same logits at every step: token `i` scores `-i`.
