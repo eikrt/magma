@@ -33,6 +33,9 @@ struct Args {
     /// Model name reported by the API (defaults to the file name without extension).
     #[arg(long)]
     alias: Option<String>,
+    /// Configuration file [default: $MAGMA_CONFIG, else ./config.toml if it exists].
+    #[arg(long)]
+    config: Option<PathBuf>,
     /// Print every rendered chat prompt to stderr (for debugging chat templates).
     #[arg(long)]
     log_prompts: bool,
@@ -47,6 +50,7 @@ enum BackendKind {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    let config = magma::config::Config::load(args.config.as_deref())?;
 
     let model = Arc::new(Model::open(&args.model).with_context(|| format!("loading {}", args.model.display()))?);
     let backend: Box<dyn Backend> = match args.backend {
@@ -74,6 +78,10 @@ fn main() -> Result<()> {
     let engine = Engine::new(model.tokenizer.clone(), backend).context("starting the worker thread")?;
     let mut state = AppState::new(engine, model.tokenizer.clone(), template, model_id.clone());
     state.log_prompts = args.log_prompts;
+    state.draft = config.draft();
+    if state.draft > 0 {
+        eprintln!("speculative decoding is on (up to {} tokens ahead)", state.draft);
+    }
     let state = Arc::new(state);
 
     let addr = SocketAddr::new(args.host, args.port);

@@ -21,6 +21,9 @@ pub use kernel::{DeltaHeads, Heads, Kernels, Recorder, Rows, Runner, Uploader, W
 /// Tokens evaluated per submission during prompt processing.
 const MAX_BATCH: usize = 32;
 
+/// Guessed tokens that can be checked along with a certain one in one submission.
+const MAX_DRAFT: usize = 7;
+
 /// Saved recurrent states kept for going back to an earlier position.
 const MAX_CHECKPOINTS: usize = 3;
 
@@ -112,7 +115,7 @@ struct Scratch {
     act: Buffer,
     /// Attention scores `[n_head, n_ctx]` per token.
     scores: Buffer,
-    /// Host-visible logits `[n_vocab]`.
+    /// Host-visible logits `[n_vocab]` for up to `MAX_DRAFT + 1` tokens.
     logits: Buffer,
 }
 
@@ -370,7 +373,7 @@ impl VkBackend {
             up: device(b * 2 * c.n_ff)?,
             act: device(b * c.n_ff)?,
             scores: device(b * c.n_head * n_ctx)?,
-            logits: Buffer::new(&gpu, c.n_vocab as u64 * 4, Placement::Host)?,
+            logits: Buffer::new(&gpu, ((MAX_DRAFT + 1) * c.n_vocab) as u64 * 4, Placement::Host)?,
         };
         let recurrent = Recurrent {
             state: device(recurrent_len)?,
@@ -436,8 +439,10 @@ impl VkBackend {
     }
 }
 
-impl Backend for VkBackend {
-    fn eval(&mut self, tokens: &[TokenId]) -> Result<Vec<f32>> {
+impl VkBackend {
+    /// Evaluate `tokens` and leave the logits after each of the last `n_out` of them in
+    /// `scratch.logits`.
+    fn run(&mut self, tokens: &[TokenId], n_out: usize) -> Result<()> {
         let model = &*self.model;
         let c = &model.config;
         check_eval_args(tokens, self.n_past, self.n_ctx, c.n_vocab)?;
@@ -588,17 +593,45 @@ impl Backend for VkBackend {
                 linear(&l.ffn_down, Rows::new(&s.act, 0, c.n_ff), &s.x, n_embd, n, true);
             }
 
-            // Logits for the last token only.
-            k.rms_norm(rec, Rows::new(&s.x, (n - 1) * n_embd, n_embd), output_norm, h, n_embd, 1, c.norm_eps);
-            linear(output, h, &s.logits, c.n_vocab, 1, false);
+            // Logits for the last tokens only.
+            k.rms_norm(rec, Rows::new(&s.x, (n - n_out) * n_embd, n_embd), output_norm, h, n_embd, n_out, c.norm_eps);
+            linear(output, h, &s.logits, c.n_vocab, n_out, false);
         })?;
 
         self.recurrent.pending = None;
         self.n_past += n;
+        Ok(())
+    }
+
+    fn read_logits(&mut self, row: usize) -> Vec<f32> {
+        let n_vocab = self.model.config.n_vocab;
         let started = std::time::Instant::now();
-        let logits = self.scratch.logits.read_f32(0, c.n_vocab);
+        let logits = self.scratch.logits.read_f32(row * n_vocab, n_vocab);
         self.host_time[1] += started.elapsed();
-        Ok(logits)
+        logits
+    }
+}
+
+impl Backend for VkBackend {
+    fn eval(&mut self, tokens: &[TokenId]) -> Result<Vec<f32>> {
+        self.run(tokens, 1)?;
+        Ok(self.read_logits(0))
+    }
+
+    fn eval_each(&mut self, tokens: &[TokenId]) -> Result<Vec<Vec<f32>>> {
+        if tokens.len() > MAX_DRAFT + 1 {
+            return Err(Error::InvalidInput(format!(
+                "logits for {} tokens were asked for at once; the limit is {}",
+                tokens.len(),
+                MAX_DRAFT + 1
+            )));
+        }
+        self.run(tokens, tokens.len())?;
+        Ok((0..tokens.len()).map(|row| self.read_logits(row)).collect())
+    }
+
+    fn max_draft(&self) -> usize {
+        MAX_DRAFT
     }
 
     fn n_past(&self) -> usize {

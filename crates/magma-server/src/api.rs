@@ -99,6 +99,11 @@ pub struct CommonOptions {
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
     pub seed: Option<i64>,
+    /// Extension: speculative decoding, guessing at most this many tokens ahead (0..=7 is
+    /// useful, 0 is off; the default comes from the server's configuration file). Changes
+    /// the speed only, never the output.
+    #[serde(default)]
+    pub draft: Option<u64>,
     pub stop: Option<Stop>,
     #[serde(default)]
     pub stream: bool,
@@ -248,6 +253,7 @@ impl CommonOptions {
             stop,
             visible_special: Vec::new(),
             constraint: None,
+            draft: self.draft.map_or(0, |d| usize::try_from(d).unwrap_or(usize::MAX)),
         })
     }
 

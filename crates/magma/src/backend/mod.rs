@@ -39,6 +39,20 @@ pub trait Backend: Send {
     /// Largest number of tokens worth passing to one `eval` call.
     fn max_batch(&self) -> usize;
 
+    /// [`Backend::eval`], returning the logits after every token instead of only the last.
+    fn eval_each(&mut self, tokens: &[TokenId]) -> Result<Vec<Vec<f32>>> {
+        if tokens.is_empty() {
+            return Err(crate::error::Error::InvalidInput("no tokens to evaluate".into()));
+        }
+        tokens.iter().map(|t| self.eval(std::slice::from_ref(t))).collect()
+    }
+
+    /// How many guessed tokens are worth checking along with a certain one in a single
+    /// [`Backend::eval_each`] call; 0 if that is no faster than evaluating them in turn.
+    fn max_draft(&self) -> usize {
+        0
+    }
+
     fn name(&self) -> &'static str;
 }
 

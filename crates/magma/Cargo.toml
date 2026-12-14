@@ -16,6 +16,7 @@ minijinja = { version = "2", features = ["loader", "preserve_order"] }
 minijinja-contrib = { version = "2", features = ["pycompat"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+toml = "0.8"
 
 [dev-dependencies]
 half.workspace = true

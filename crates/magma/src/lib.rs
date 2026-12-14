@@ -1,6 +1,8 @@
 //! magma: a GGUF runtime on Vulkan.
 
 pub mod backend;
+pub mod config;
+pub mod draft;
 pub mod error;
 pub mod gguf;
 pub mod grammar;

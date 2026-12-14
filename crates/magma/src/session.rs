@@ -2,7 +2,10 @@
 
 use std::time::{Duration, Instant};
 
+use std::collections::VecDeque;
+
 use crate::backend::Backend;
+use crate::draft::{self, Pace};
 use crate::error::{Error, Result};
 use crate::sampler::{Sampler, SamplerParams};
 use crate::grammar::Constraint;
@@ -21,6 +24,11 @@ pub struct GenerateParams {
     /// Restricts what may be generated (e.g. to JSON of some schema). When the constraint
     /// is fulfilled and nothing may follow, generation stops as with an end token.
     pub constraint: Option<Constraint>,
+    /// Speculative decoding: guess at most this many tokens ahead (see [`crate::draft`])
+    /// and check them together with each generated token. 0 turns it off. The output is
+    /// the same either way; only the speed differs. Has no effect on backends that gain
+    /// nothing from it.
+    pub draft: usize,
 }
 
 impl Default for GenerateParams {
@@ -31,6 +39,7 @@ impl Default for GenerateParams {
             stop: Vec::new(),
             visible_special: Vec::new(),
             constraint: None,
+            draft: 0,
         }
     }
 }
@@ -59,6 +68,9 @@ pub struct GenerateOutput {
     pub cached_tokens: usize,
     pub prompt_time: Duration,
     pub generate_time: Duration,
+    /// Tokens that were guessed ahead and evaluated, and how many of them were kept.
+    pub drafted: usize,
+    pub draft_kept: usize,
 }
 
 pub struct Session {
@@ -165,6 +177,20 @@ impl Session {
         }
     }
 
+    /// As [`Session::eval`], with the logits after every token.
+    fn eval_each(&mut self, tokens: &[TokenId]) -> Result<Vec<Vec<f32>>> {
+        match self.backend.eval_each(tokens) {
+            Ok(rows) => {
+                self.tokens.extend_from_slice(tokens);
+                Ok(rows)
+            }
+            Err(e) => {
+                self.tokens.truncate(self.backend.n_past());
+                Err(e)
+            }
+        }
+    }
+
     /// Evaluate `prompt` (reusing any cached prefix) and generate a continuation.
     ///
     /// `on_text` is called between prompt batches and after every generated token with the
@@ -189,6 +215,8 @@ impl Session {
                 cached_tokens: 0,
                 prompt_time,
                 generate_time: Duration::ZERO,
+                drafted: 0,
+                draft_kept: 0,
             });
         };
         let gen_start = Instant::now();
@@ -199,6 +227,17 @@ impl Session {
         let mut text = String::new();
         let mut generated = Vec::new();
         let mut constraint = params.constraint.clone();
+        // The sequence so far: the prompt and what was generated. The cache holds it up to
+        // its last token, or, while guesses are being checked, all of it and the guesses
+        // that are left, whose logits wait in `rows`.
+        let mut seq = self.tokens.clone();
+        let mut guesses: VecDeque<TokenId> = VecDeque::new();
+        let mut rows: VecDeque<Vec<f32>> = VecDeque::new();
+        let max_draft = params.draft.min(self.backend.max_draft());
+        let mut pace = Pace::new(max_draft);
+        // Guesses of the current step that were kept so far.
+        let mut step_kept = 0;
+        let (mut drafted, mut draft_kept) = (0, 0);
         // Special tokens other than end-of-turn carry no user-visible text.
         let is_hidden = |token: TokenId| tokenizer.is_special(token) && !params.visible_special.contains(&token);
 
@@ -206,7 +245,7 @@ impl Session {
             if generated.len() >= params.max_tokens {
                 break StopReason::MaxTokens;
             }
-            let mut token = sampler.sample(&logits, &self.tokens);
+            let mut token = sampler.sample(&logits, &seq);
             if let Some(c) = &constraint {
                 if c.is_complete() {
                     break StopReason::EndToken;
@@ -235,13 +274,14 @@ impl Session {
                         // Nothing in the vocabulary can continue the output.
                         break StopReason::EndToken;
                     }
-                    token = sampler.sample(&logits, &self.tokens);
+                    token = sampler.sample(&logits, &seq);
                 }
             }
             if tokenizer.is_end(token) {
                 break StopReason::EndToken;
             }
             generated.push(token);
+            seq.push(token);
 
             let hidden = is_hidden(token);
             if let (Some(c), false) = (&mut constraint, hidden) {
@@ -260,11 +300,70 @@ impl Session {
                 break StopReason::StopString;
             }
 
-            if self.backend.n_past() >= self.backend.n_ctx() {
+            if seq.len() > self.backend.n_ctx() {
                 break StopReason::ContextFull;
             }
-            logits = self.eval(&[token])?;
+
+            // A right guess: the logits after this token are there already.
+            if guesses.front() == Some(&token) {
+                guesses.pop_front();
+                logits = rows.pop_front().expect("one row of logits per guess");
+                draft_kept += 1;
+                step_kept += 1;
+                if guesses.is_empty() {
+                    pace.kept();
+                }
+                continue;
+            }
+            // A wrong one: the cache goes back to before it, or further if it must.
+            if !guesses.is_empty() {
+                guesses.clear();
+                rows.clear();
+                pace.failed(step_kept);
+                self.truncate(seq.len() - 1);
+            }
+
+            // Evaluate what the cache lacks: this token, after any that had to be taken
+            // back with a wrong guess, and new guesses along with them.
+            let n_missing = seq.len() - self.tokens.len();
+            let left = params.max_tokens - generated.len();
+            let room = self.backend.n_ctx() - seq.len();
+            let guessed = match pace.take().min(left).min(room) {
+                0 => Vec::new(),
+                n => draft::lookup(&seq, n),
+            };
+            let from = self.tokens.len();
+            let max_batch = self.backend.max_batch().max(1);
+            if guessed.is_empty() {
+                for chunk in seq[from..].to_vec().chunks(max_batch) {
+                    logits = self.eval(chunk)?;
+                }
+                continue;
+            }
+            // One call can give the logits of a few tokens only; more are evaluated ahead.
+            let each = (self.backend.max_draft() + 1).saturating_sub(guessed.len()).max(1);
+            let ahead = n_missing.saturating_sub(each);
+            for chunk in seq[from..from + ahead].to_vec().chunks(max_batch) {
+                self.eval(chunk)?;
+            }
+            // Where the cache returns to if a guess is wrong.
+            self.backend.checkpoint();
+            let mut batch = seq[from + ahead..].to_vec();
+            let n_certain = batch.len();
+            batch.extend_from_slice(&guessed);
+            let mut each: VecDeque<_> = self.eval_each(&batch)?.into();
+            each.drain(..n_certain - 1);
+            logits = each.pop_front().expect("one row of logits per token");
+            rows = each;
+            drafted += guessed.len();
+            guesses = guessed.into();
+            step_kept = 0;
         };
+
+        // Guesses that were not reached leave the cache, which then holds the output.
+        if self.tokens.len() > seq.len() {
+            self.truncate(seq.len());
+        }
 
         // Flush text that was held back, unless a stop string ended the run.
         if !matches!(stop_reason, StopReason::StopString | StopReason::Cancelled) {
@@ -284,6 +383,8 @@ impl Session {
             cached_tokens,
             prompt_time,
             generate_time: gen_start.elapsed(),
+            drafted,
+            draft_kept,
         })
     }
 }
@@ -444,6 +545,127 @@ mod tests {
         }
         fn name(&self) -> &'static str {
             "saving"
+        }
+    }
+
+    /// A backend that tells a fixed story: after `n` tokens, whatever they are, it favours
+    /// `story[n]`. It checks guesses eight tokens at a time, and can be made to go back
+    /// only to saved positions.
+    struct Story {
+        story: Vec<TokenId>,
+        n_past: usize,
+        saving: bool,
+        saved: Vec<usize>,
+        /// Tokens per call.
+        evals: Vec<usize>,
+    }
+
+    impl Story {
+        fn logits(&self, n: usize) -> Vec<f32> {
+            let mut logits = vec![0.0; 27];
+            logits[self.story[n] as usize] = 1.0;
+            logits
+        }
+    }
+
+    impl Backend for Story {
+        fn eval(&mut self, tokens: &[TokenId]) -> Result<Vec<f32>> {
+            Ok(self.eval_each(tokens)?.pop().unwrap())
+        }
+        fn eval_each(&mut self, tokens: &[TokenId]) -> Result<Vec<Vec<f32>>> {
+            crate::backend::check_eval_args(tokens, self.n_past, self.story.len() - 1, 27)?;
+            self.evals.push(tokens.len());
+            let rows = (1..=tokens.len()).map(|i| self.logits(self.n_past + i)).collect();
+            self.n_past += tokens.len();
+            Ok(rows)
+        }
+        fn max_draft(&self) -> usize {
+            7
+        }
+        fn n_past(&self) -> usize {
+            self.n_past
+        }
+        fn n_ctx(&self) -> usize {
+            self.story.len() - 1
+        }
+        fn truncate(&mut self, n: usize) {
+            if n >= self.n_past {
+                return;
+            }
+            if self.saving {
+                self.saved.retain(|&at| at <= n);
+                self.n_past = self.saved.last().copied().unwrap_or(0);
+            } else {
+                self.n_past = n;
+            }
+        }
+        fn checkpoint(&mut self) {
+            self.saved.retain(|&at| at < self.n_past);
+            self.saved.push(self.n_past);
+        }
+        fn keeps_checkpoints(&self) -> bool {
+            self.saving
+        }
+        fn max_batch(&self) -> usize {
+            4
+        }
+        fn name(&self) -> &'static str {
+            "story"
+        }
+    }
+
+    #[test]
+    fn guessing_ahead_changes_the_speed_but_not_the_output() {
+        let tok = alphabet();
+        // The prompt (nine tokens) repeats itself, and so does the continuation for a
+        // while; then it departs from the pattern, returns to it and ends in a run.
+        let story: Vec<TokenId> = vec![
+            0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 9, 3, 4, 5, 0, 7, 7, 7, 7, 7, 7, 8, 26, 26,
+        ];
+        let prompt = &story[..9];
+        for saving in [false, true] {
+            let run = |draft: usize, max_tokens: usize, stop: &[&str]| {
+                let mut s = Session::new(Box::new(Story {
+                    story: story.clone(),
+                    n_past: 0,
+                    saving,
+                    saved: Vec::new(),
+                    evals: Vec::new(),
+                }));
+                let params = GenerateParams {
+                    draft,
+                    ..greedy(max_tokens, stop)
+                };
+                let mut streamed = String::new();
+                let out = s
+                    .generate(&tok, prompt, &params, |t| {
+                        streamed.push_str(t);
+                        true
+                    })
+                    .unwrap();
+                assert_eq!(streamed, out.text);
+                // The cache holds a prefix of the prompt and the output, and no guesses.
+                let all = [prompt, &out.tokens[..]].concat();
+                assert!(all.starts_with(s.tokens()), "saving {saving}, draft {draft}: {:?}", s.tokens());
+                assert_eq!(s.backend().n_past(), s.tokens().len());
+                out
+            };
+            for (max_tokens, stop) in [(100, &[][..]), (5, &[]), (11, &[]), (100, &["jd"]), (100, &["hhhh"])] {
+                let plain = run(0, max_tokens, stop);
+                assert_eq!((plain.drafted, plain.draft_kept), (0, 0));
+                for draft in [1, 3, 7] {
+                    let fast = run(draft, max_tokens, stop);
+                    let what = format!("saving {saving}, draft {draft}, max {max_tokens}, stop {stop:?}");
+                    assert_eq!(fast.tokens, plain.tokens, "{what}");
+                    assert_eq!(fast.text, plain.text, "{what}");
+                    assert_eq!(fast.stop_reason, plain.stop_reason, "{what}");
+                    assert!(fast.draft_kept <= fast.drafted, "{what}");
+                }
+            }
+            let (plain, fast) = (run(0, 100, &[]), run(7, 100, &[]));
+            assert_eq!(plain.text, "defabcjdefahhhhhhi");
+            assert_eq!(plain.stop_reason, StopReason::EndToken);
+            assert!(fast.draft_kept >= 5, "saving {saving}: kept {} of {}", fast.draft_kept, fast.drafted);
         }
     }
 

@@ -1,0 +1,15 @@
+# magma configuration.
+#
+# Read by `magma run` and `magma-server` from the file given with `--config`, else from
+# the path in $MAGMA_CONFIG, else from `config.toml` in the working directory. Every
+# setting is optional; without a file the defaults shown here apply.
+
+[speculative]
+# Speculative decoding: guess the next tokens from earlier text and check them in one
+# step. It changes the speed only, never the output: faster when the output repeats text
+# from the context (code edits, quoting), about the same otherwise.
+# Overridden by `--draft N` on the command line and by a `draft` field in a server
+# request (0 turns it off there).
+enabled = false
+# The most tokens guessed ahead at once. The Vulkan backend uses at most 7.
+max_draft = 7

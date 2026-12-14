@@ -73,6 +73,10 @@ enum Command {
         /// Print GPU time per kernel for the generation phase (Vulkan only).
         #[arg(long)]
         profile: bool,
+        /// Tokens evaluated per step of the generation phase, with logits for each of
+        /// them: what a step of speculative decoding costs.
+        #[arg(long, default_value_t = 1)]
+        batch: usize,
     },
     /// Print the most likely next tokens after a prompt, with their probabilities.
     Top {
@@ -116,6 +120,14 @@ struct RunArgs {
     repeat_penalty: f32,
     #[arg(long, default_value_t = 0)]
     seed: u64,
+    /// Speculative decoding: guess up to this many tokens ahead from earlier text and
+    /// check them in one step (at most 7 are used; 0 turns it off). The output is the same.
+    /// Defaults to what the configuration file says.
+    #[arg(long)]
+    draft: Option<usize>,
+    /// Configuration file [default: $MAGMA_CONFIG, else ./config.toml if it exists].
+    #[arg(long)]
+    config: Option<PathBuf>,
     /// Stop when this string is generated (repeatable).
     #[arg(long)]
     stop: Vec<String>,
@@ -172,7 +184,8 @@ fn main() -> Result<()> {
             ctx,
             backend,
             profile,
-        } => bench(&model, prompt_tokens, gen_tokens, ctx, backend, profile),
+            batch,
+        } => bench(&model, prompt_tokens, gen_tokens, ctx, backend, profile, batch),
         Command::Top {
             model,
             prompt,
@@ -260,6 +273,7 @@ fn tokenize(path: &PathBuf, text: &str, parse_special: bool, ids_only: bool) -> 
 }
 
 fn run(args: RunArgs) -> Result<()> {
+    let config = magma::config::Config::load(args.config.as_deref())?;
     let model = open_model(&args.model)?;
     let backend = make_backend(args.backend, &model, args.ctx)?;
     let mut session = Session::new(backend);
@@ -277,6 +291,7 @@ fn run(args: RunArgs) -> Result<()> {
             ..SamplerParams::default()
         },
         stop: args.stop,
+        draft: args.draft.unwrap_or(config.draft()),
         ..GenerateParams::default()
     };
 
@@ -302,6 +317,14 @@ fn run(args: RunArgs) -> Result<()> {
         rate(out.tokens.len(), out.generate_time),
         out.stop_reason,
     );
+    if out.drafted > 0 {
+        eprintln!(
+            "guessed ahead: {} of {} tokens kept ({:.0}% of the output)",
+            out.draft_kept,
+            out.drafted,
+            out.draft_kept as f64 * 100.0 / out.tokens.len().max(1) as f64
+        );
+    }
     Ok(())
 }
 
@@ -438,7 +461,9 @@ fn bench(
     ctx: usize,
     kind: BackendKind,
     profile: bool,
+    batch: usize,
 ) -> Result<()> {
+    anyhow::ensure!(batch >= 1, "a step needs at least one token");
     let model = open_model(path)?;
     anyhow::ensure!(prompt_tokens >= 1, "the prompt needs at least one token");
     anyhow::ensure!(prompt_tokens + gen_tokens <= ctx, "prompt and generated tokens exceed the context");
@@ -484,11 +509,24 @@ fn bench(
         _ => unreachable!("one backend was created"),
     };
     let start = std::time::Instant::now();
-    for _ in 0..gen_tokens {
-        let t = argmax(&logits) as u32;
-        logits = backend.eval(&[t])?;
+    if batch == 1 {
+        for _ in 0..gen_tokens {
+            let t = argmax(&logits) as u32;
+            logits = backend.eval(&[t])?;
+        }
+    } else {
+        // Steps of `batch` tokens: the most likely one and filler after it.
+        let mut step = prompt[..batch].to_vec();
+        for _ in 0..gen_tokens / batch {
+            step[0] = argmax(&logits) as u32;
+            logits = backend.eval_each(&step)?.pop().expect("one row of logits per token");
+        }
     }
     let gen_time = start.elapsed();
+    if batch > 1 {
+        let steps = (gen_tokens / batch).max(1);
+        println!("{:.2} ms per step of {batch} tokens", gen_time.as_secs_f64() * 1e3 / steps as f64);
+    }
 
     println!(
         "{}: prompt {prompt_tokens} tokens in {prompt_time:.2?} = {:.1} tok/s | generation {gen_tokens} tokens in {gen_time:.2?} = {:.1} tok/s",

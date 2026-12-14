@@ -46,6 +46,9 @@ pub struct AppState {
     pub model_id: String,
     /// Print each rendered chat prompt to stderr (for debugging templates).
     pub log_prompts: bool,
+    /// Speculative decoding for requests that do not set `draft` themselves: the most
+    /// tokens to guess ahead, 0 for none.
+    pub draft: usize,
     created: u64,
     counter: AtomicU64,
 }
@@ -58,6 +61,7 @@ impl AppState {
             template,
             model_id,
             log_prompts: false,
+            draft: 0,
             created: unix_time(),
             counter: AtomicU64::new(0),
         }
@@ -268,6 +272,9 @@ async fn respond(
     // Requests without a seed get a different one each time.
     let fallback_seed = created.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ serial;
     let mut params = options.generate_params(n_ctx - prompt.len(), fallback_seed)?;
+    if options.draft.is_none() {
+        params.draft = state.draft;
+    }
     let mut reply = Reply {
         think: plan.reasoning.map(ThinkStream::new),
         tools: None,
