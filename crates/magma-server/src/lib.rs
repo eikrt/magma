@@ -30,7 +30,8 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 use api::{
-    ApiError, ChatRequest, CommonOptions, CompletionRequest, Endpoint, ResponseMeta, ToolChoice, Usage, finish_reason,
+    ApiError, ChatRequest, CommonOptions, CompletionRequest, Endpoint, ResponseMeta, Timings, ToolChoice, Usage,
+    finish_reason,
 };
 use engine::{Engine, Event};
 
@@ -372,6 +373,8 @@ async fn respond(
                         prompt_tokens,
                         completion_tokens,
                         cached_tokens,
+                        prompt_time,
+                        generate_time,
                     } => {
                         let (reasoning, rest, calls) = reply.finish();
                         let mut finish = finish_reason(reason);
@@ -386,12 +389,13 @@ async fn respond(
                             finish = "tool_calls";
                             sent = send(meta.tool_calls_chunk(&calls)).await;
                         }
+                        let usage = Usage::new(prompt_tokens, completion_tokens, cached_tokens);
+                        let timings = Timings::new(usage, prompt_time, generate_time);
                         if sent.is_ok() {
-                            sent = send(meta.finish_chunk(finish)).await;
+                            sent = send(timings.attach(meta.finish_chunk(finish))).await;
                         }
                         if sent.is_ok() && include_usage {
-                            let usage = Usage::new(prompt_tokens, completion_tokens, cached_tokens);
-                            sent = send(meta.usage_chunk(usage)).await;
+                            sent = send(timings.attach(meta.usage_chunk(usage))).await;
                         }
                         sent
                     }
@@ -422,13 +426,16 @@ async fn respond(
                 prompt_tokens,
                 completion_tokens,
                 cached_tokens,
+                prompt_time,
+                generate_time,
             } => {
                 let (reasoning, rest, calls) = reply.finish();
                 thoughts.push_str(&reasoning);
                 text.push_str(&rest);
                 let finish = if calls.is_empty() { finish_reason(reason) } else { "tool_calls" };
                 let usage = Usage::new(prompt_tokens, completion_tokens, cached_tokens);
-                return Ok(axum::Json(meta.full(&text, &thoughts, &calls, finish, usage)).into_response());
+                let timings = Timings::new(usage, prompt_time, generate_time);
+                return Ok(axum::Json(timings.attach(meta.full(&text, &thoughts, &calls, finish, usage))).into_response());
             }
             Event::Failed(error) => return Err(error),
         }

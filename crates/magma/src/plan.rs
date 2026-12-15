@@ -38,6 +38,10 @@ pub struct ParallelParams {
     pub plan_tokens: usize,
     /// Check the places where parts meet and write again what does not fit.
     pub repair: bool,
+    /// Let the model say first how long its answer will be, and fit the plan to that: the
+    /// number of parts, the length of the outline and of a part (see [`Sizing`]). An answer
+    /// too short to gain from a plan is then written as usual, without an outline.
+    pub adaptive: bool,
 }
 
 impl Default for ParallelParams {
@@ -47,6 +51,7 @@ impl Default for ParallelParams {
             chunk_tokens: 192,
             plan_tokens: 160,
             repair: true,
+            adaptive: false,
         }
     }
 }
@@ -62,14 +67,122 @@ pub const SEAM_MIN_PROB: f32 = 1e-4;
 const REPAIR_TOKENS: usize = 32;
 /// The outline of an answer that is too short to have parts, as the request words it.
 const DIRECT: &str = "Direct answer";
+/// What is put after the prompt to make the model say how long its answer will be; the
+/// beginning of [`outline_request`] for an answer of a known length.
+const ESTIMATE_REQUEST: &str = "Word count of my answer:";
+/// The most tokens read for the length of the answer.
+const ESTIMATE_TOKENS: usize = 8;
+/// Tokens that a word takes, as a fraction.
+const TOKENS_PER_WORD: (usize, usize) = (4, 3);
+/// Models say fewer words than they go on to write, the more so the shorter the answer: an
+/// estimate is taken to mean this many times as much, but no more than this many words on
+/// top of it.
+const ESTIMATE_FACTOR: usize = 6;
+const ESTIMATE_EXTRA_MAX: usize = 800;
+/// An answer estimated to be shorter than this many words is written without a plan: the
+/// outline would take about as many steps as it saves.
+const DIRECT_WORDS: usize = 150;
+/// What a line of the outline of a sized plan is expected to take in tokens, and the most
+/// it is given.
+const LINE_TOKENS: usize = 10;
+const LINE_TOKENS_MAX: usize = 20;
+/// The most parts of a sized plan. A step for several parts is cheaper per token than one
+/// of ordinary decoding only up to a point: on the Vulkan backend about half the cost from
+/// four parts on and no less with more (`magma bench --branches` measures it), while every
+/// further part costs a line of outline and makes the answer more fragmented.
+const SIZED_PARTS_MAX: usize = 8;
+/// A part of a sized plan may be this many times as long as planned before it is cut (a
+/// fraction), and is given at least this many tokens.
+const PART_SLACK: (usize, usize) = (3, 2);
+const SIZED_CHUNK_MIN: usize = 48;
+/// Once half the parts of a sized plan have ended, the others may be this many times as long
+/// as the middle one of those (a fraction) before they are cut: a part that goes on alone
+/// is written at the speed of ordinary decoding, and the lengths planned say little about
+/// the lengths written.
+const STRAGGLER_SLACK: (usize, usize) = (3, 2);
 /// What separates the parts in the answer.
 const SEPARATOR: &str = "\n\n";
 /// How a part's heading starts; a part ends where the model starts the next one.
 const PART_MARK: &str = "\n## ";
 
+/// A plan fitted to the length that the model expects its answer to have.
+///
+/// Writing an answer of `L` tokens in `n` parts takes about as many steps as the outline
+/// and the longest part have tokens: `n * w + L / n` for outline lines of `w` tokens. That
+/// is least for `n = sqrt(L / w)`, so a short answer gets few, short parts under a short
+/// outline, and a long one more, up to [`SIZED_PARTS_MAX`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Sizing {
+    /// The length of the answer in words, as the model estimated it.
+    words: usize,
+    /// The most parts to outline.
+    parts: usize,
+    /// The words of one part.
+    part_words: usize,
+}
+
+impl Sizing {
+    /// The plan for an answer of `words` words in at most `max_parts` parts; `None` if the
+    /// answer is too short for one.
+    fn new(words: usize, max_parts: usize) -> Option<Self> {
+        if words < DIRECT_WORDS || max_parts < 2 {
+            return None;
+        }
+        let tokens = words.saturating_mul(TOKENS_PER_WORD.0) / TOKENS_PER_WORD.1;
+        let parts = ((tokens as f64 / LINE_TOKENS as f64).sqrt().round() as usize).clamp(2, max_parts.min(SIZED_PARTS_MAX));
+        // To the nearest ten, which reads like a length and not like a count.
+        let part_words = ((words / parts + 5) / 10 * 10).max(20);
+        Some(Self { words, parts, part_words })
+    }
+
+    /// The most tokens of the outline.
+    fn plan_tokens(&self) -> usize {
+        self.parts * LINE_TOKENS_MAX
+    }
+
+    /// The most tokens of one part.
+    fn chunk_tokens(&self) -> usize {
+        let planned = self.part_words.saturating_mul(TOKENS_PER_WORD.0) / TOKENS_PER_WORD.1;
+        (planned.saturating_mul(PART_SLACK.0) / PART_SLACK.1).max(SIZED_CHUNK_MIN)
+    }
+}
+
+/// The length in words to plan for when the model estimates `words` (see [`ESTIMATE_FACTOR`]).
+fn calibrated(words: usize) -> usize {
+    words.saturating_mul(ESTIMATE_FACTOR).min(words.saturating_add(ESTIMATE_EXTRA_MAX))
+}
+
+/// The number of words that `text`, the model's continuation of [`ESTIMATE_REQUEST`], starts
+/// with: `None` while that is open, which it no longer is once the text has `ended`, and
+/// `Some(None)` if the text does not start with a number.
+fn parse_estimate(text: &str, ended: bool) -> Option<Option<usize>> {
+    let text = text.trim_start();
+    let len = text.bytes().take_while(|b| b.is_ascii_digit() || *b == b',').count();
+    if len == text.len() && !ended {
+        return None;
+    }
+    let digits: String = text[..len].chars().filter(char::is_ascii_digit).collect();
+    // "1.5 thousand" and the like are not read as "1".
+    let fraction = text[len..].starts_with('.') && text[len + 1..].starts_with(|c: char| c.is_ascii_digit());
+    let thousands = text[len..].trim_start().starts_with(['k', 'K']);
+    Some(match digits.parse::<usize>() {
+        Ok(_) if fraction => None,
+        Ok(n) if thousands => Some(n.saturating_mul(1000)),
+        Ok(n) => Some(n),
+        Err(_) => None,
+    })
+}
+
 /// What is put after the prompt to make the model write an outline; ends with the number
 /// of the first line.
-fn outline_request(max_parts: usize) -> String {
+fn outline_request(max_parts: usize, sizing: Option<&Sizing>) -> String {
+    if let Some(s) = sizing {
+        return format!(
+            "{ESTIMATE_REQUEST} {}\nOutline of my answer: one line for each part of it, in the order the parts will \
+             be written, at most {} lines. Each line is a heading of at most six words, not a sentence.\n1.",
+            s.words, s.parts
+        );
+    }
     format!(
         "Outline of my answer: one short line for each part of it, in the order the parts will be written, \
          at most {max_parts} lines. An answer of a sentence or two has no parts: its outline is the single line \
@@ -78,15 +191,19 @@ fn outline_request(max_parts: usize) -> String {
 }
 
 /// What follows the prompt once the outline is known and is shared by all parts.
-fn shared_text(max_parts: usize, parts: &[String]) -> String {
-    let mut text = outline_request(max_parts);
+fn shared_text(max_parts: usize, sizing: Option<&Sizing>, parts: &[String]) -> String {
+    let mut text = outline_request(max_parts, sizing);
     text.truncate(text.len() - "1.".len());
     for (i, part) in parts.iter().enumerate() {
         text.push_str(&format!("{}. {part}\n", i + 1));
     }
+    let length = match sizing {
+        Some(s) => format!("about {} words", s.part_words),
+        None => "a paragraph or two".to_string(),
+    };
     text.push_str(&format!(
         "\nThe answer in full, in {} sections, one for each line of the outline. Every section develops only its \
-         own line, in a paragraph or two of plain prose, and reads on from the section before it without repeating \
+         own line, in {length} of plain prose, and reads on from the section before it without repeating \
          it or the outline.",
         parts.len()
     ));
@@ -304,6 +421,34 @@ impl Session {
         rows
     }
 
+    /// Ask the model how many words its answer to the cached prompt will have; `None` if
+    /// it does not say. The cache then holds the question and what was read of the reply.
+    fn estimate_words(&mut self, tokenizer: &Tokenizer, params: &GenerateParams) -> Result<Option<usize>> {
+        let request = tokenizer.encode(ESTIMATE_REQUEST, false, false);
+        if self.tokens.len() + request.len() + ESTIMATE_TOKENS > self.backend.n_ctx() {
+            return Ok(None);
+        }
+        let mut logits = self.eval_all(&request)?;
+        // The likeliest number: an estimate is not a place for variety.
+        let mut sampler = Sampler::new(SamplerParams {
+            temperature: 0.0,
+            ..params.sampler.clone()
+        });
+        let mut reply = Vec::new();
+        for _ in 0..ESTIMATE_TOKENS {
+            let token = sampler.sample(&logits, &self.tokens);
+            if tokenizer.is_end(token) || tokenizer.is_special(token) {
+                break;
+            }
+            reply.extend_from_slice(tokenizer.piece(token));
+            if let Some(words) = parse_estimate(&String::from_utf8_lossy(&reply), false) {
+                return Ok(words);
+            }
+            logits = self.eval(&[token])?;
+        }
+        Ok(parse_estimate(&String::from_utf8_lossy(&reply), true).flatten())
+    }
+
     /// Generate with a plan (see the module). `None` if that is not possible or not worth
     /// it here; the cache then holds a beginning of the prompt and nothing was passed to
     /// `on_text`.
@@ -320,7 +465,7 @@ impl Session {
             return Ok(None);
         }
         let n_ctx = self.backend.n_ctx();
-        let request = tokenizer.encode(&outline_request(max_parts), false, false);
+        let request = tokenizer.encode(&outline_request(max_parts, None), false, false);
         if prompt.len() + request.len() + par.plan_tokens + 2 * MIN_CHUNK > n_ctx {
             return Ok(None);
         }
@@ -341,6 +486,7 @@ impl Session {
             outline: Vec::new(),
             plan_tokens: 0,
             seams_repaired: 0,
+            estimated_words: None,
         };
         let Some((_, cached_tokens)) = primed else {
             return Ok(Some(output(String::new(), StopReason::Cancelled, 0, Instant::now())));
@@ -351,14 +497,52 @@ impl Session {
             Ok(Some(output(text, StopReason::Cancelled, cached_tokens, gen_start)))
         };
 
+        let trace = std::env::var_os("MAGMA_PLAN_TRACE").is_some();
+        let mut mark = Instant::now();
+        let mut lap = |what: &str| {
+            if trace {
+                eprintln!("[plan] {what}: {:.1} ms", mark.elapsed().as_secs_f64() * 1e3);
+            }
+            mark = Instant::now();
+        };
+        // 0. The length of the answer, if the plan is to be fitted to it. Without an
+        //    estimate the plan is the usual one.
+        let estimated_words = if par.adaptive { self.estimate_words(tokenizer, params)? } else { None };
+        let sizing = match estimated_words.map(|words| Sizing::new(calibrated(words).min(params.max_tokens), max_parts)) {
+            Some(None) => {
+                self.truncate(prompt.len());
+                return Ok(None);
+            }
+            Some(sizing) => sizing,
+            None => None,
+        };
+        lap("estimate");
+        let max_parts = sizing.map_or(max_parts, |s| s.parts);
+        let plan_limit = sizing.map_or(par.plan_tokens, |s| s.plan_tokens().min(par.plan_tokens));
+        let chunk_limit = sizing.map_or(par.chunk_tokens, |s| s.chunk_tokens().min(par.chunk_tokens));
+
         // 1. The outline, written in turn.
-        let mut logits = self.eval_all(&request)?;
+        let mut logits = match &sizing {
+            // The cache holds the beginning of this request.
+            Some(s) => {
+                let request = tokenizer.encode(&outline_request(max_parts, Some(s)), false, false);
+                if prompt.len() + request.len() + plan_limit + 2 * MIN_CHUNK > n_ctx {
+                    self.truncate(prompt.len());
+                    return Ok(None);
+                }
+                self.prime(&[prompt, &request].concat())?.0
+            }
+            None => {
+                self.truncate(prompt.len());
+                self.eval_all(&request)?
+            }
+        };
         let mut sampler = Sampler::new(params.sampler.clone());
         let mut outline = b"1.".to_vec();
         let mut plan_tokens = 0;
         let parts = loop {
             let token = sampler.sample(&logits, &self.tokens);
-            let ended = tokenizer.is_end(token) || plan_tokens == par.plan_tokens || self.tokens.len() == n_ctx;
+            let ended = tokenizer.is_end(token) || plan_tokens == plan_limit || self.tokens.len() == n_ctx;
             if !ended && !tokenizer.is_special(token) {
                 outline.extend_from_slice(tokenizer.piece(token));
             }
@@ -373,17 +557,18 @@ impl Session {
             logits = self.eval(&[token])?;
         };
 
+        lap(&format!("outline ({plan_tokens} tokens)"));
         // 2. What all parts share, and the room there is for them: every part needs its
         //    heading twice (once to follow the part before it) and a few tokens for mending.
         let n = parts.len();
-        let shared = tokenizer.encode(&shared_text(max_parts, &parts), false, false);
+        let shared = tokenizer.encode(&shared_text(max_parts, sizing.as_ref(), &parts), false, false);
         let headers: Vec<Vec<TokenId>> =
             (0..n).map(|i| tokenizer.encode(&part_header(i, &parts), false, false)).collect();
         let mending = if par.repair { SEAM_WINDOW + REPAIR_TOKENS } else { 0 };
         let overhead = 2 * headers.iter().map(Vec::len).sum::<usize>() + n * mending;
         let room = n_ctx.saturating_sub(prompt.len() + shared.len() + overhead);
         let limit = (params.max_tokens / n.max(1)).min(room / n.max(1));
-        let cap = par.chunk_tokens.min(limit);
+        let cap = chunk_limit.min(limit);
         // A part that reaches its length is brought to the end of its sentence.
         let hard_cap = if par.repair { (cap + REPAIR_TOKENS).min(limit) } else { cap };
         let direct = parts.first().is_some_and(|p| p.trim_end_matches('.').eq_ignore_ascii_case(DIRECT));
@@ -392,6 +577,7 @@ impl Session {
             return Ok(None);
         }
         self.prime(&[prompt, &shared].concat())?;
+        lap(&format!("shared text ({} tokens)", shared.len()));
         // Where a model with recurrent layers returns to when the branches are dropped.
         self.backend.checkpoint();
         let base = self.tokens.len();
@@ -430,9 +616,25 @@ impl Session {
             step.push(b.at(header[header.len() - 1]));
         }
         let mut rows = self.eval_branches(base, &step, n)?;
+        lap(&format!("headings ({} tokens)", step.len()));
         let mut active: Vec<usize> = (0..n).collect();
         let mut full = false;
+        // Per width: steps, time evaluating, time on the host between evaluations.
+        let mut widths = vec![(0usize, 0f64, 0f64); n + 1];
+        let mut host = Instant::now();
         loop {
+            // The lengths of the parts that have ended decide how long the others may get.
+            let (cap, hard_cap) = match &sizing {
+                Some(_) if 2 * (n - active.len()) >= n => {
+                    let mut ended: Vec<usize> =
+                        branches.iter().filter(|b| b.end.is_some()).map(|b| b.n_generated).collect();
+                    ended.sort_unstable();
+                    let middle = ended[ended.len() / 2];
+                    let cap = cap.min((middle * STRAGGLER_SLACK.0 / STRAGGLER_SLACK.1).max(MIN_CHUNK));
+                    (cap, if par.repair { (cap + REPAIR_TOKENS).min(limit) } else { cap })
+                }
+                _ => (cap, hard_cap),
+            };
             for (&i, row) in active.iter().zip(&rows) {
                 let b = &mut branches[i];
                 let token = b.sampler.sample(row, &b.fed);
@@ -473,8 +675,26 @@ impl Session {
                 b.fed.push(token);
                 step.push(b.at(token));
             }
+            let host_ms = host.elapsed().as_secs_f64() * 1e3;
+            let eval = Instant::now();
             rows = self.eval_branches(base, &step, step.len())?;
+            let w = &mut widths[step.len()];
+            *w = (w.0 + 1, w.1 + eval.elapsed().as_secs_f64() * 1e3, w.2 + host_ms);
+            host = Instant::now();
         }
+        if trace {
+            for (width, &(steps, eval, host)) in widths.iter().enumerate().filter(|(_, w)| w.0 > 0) {
+                eprintln!(
+                    "[plan]   width {width:>2}: {steps:>4} steps, eval {eval:>7.1} ms ({:.2} ms/step, {:.2} ms/token), host {host:>6.1} ms ({:.2} ms/step)",
+                    eval / steps as f64,
+                    eval / (steps * width) as f64,
+                    host / steps as f64
+                );
+            }
+            let lens: Vec<usize> = branches.iter().map(|b| b.n_generated).collect();
+            eprintln!("[plan]   part lengths {lens:?}, cap {cap}, hard cap {hard_cap}");
+        }
+        lap("parts");
 
         // 4. The answer: the parts in order, up to one that a stop string ended, without
         //    those that are empty.
@@ -522,6 +742,7 @@ impl Session {
                 decoder: StreamDecoder::new(),
             });
         }
+        lap(&format!("seam leads ({} seams)", seams.len()));
         // Branches for the openings: those that are checked, then those that are written.
         let probe = |seam: &Seam| (n + 1 + seam.part) as u32;
         let rewrite = |seam: &Seam| (2 * n + 1 + seam.part) as u32;
@@ -548,6 +769,7 @@ impl Session {
                 seams[i].logits = row;
             }
         }
+        lap("seam probes");
         let mut budget = params.max_tokens.saturating_sub(n_tokens) / REPAIR_TOKENS;
         for seam in &mut seams {
             seam.writing = seam.fit < SEAM_MIN_PROB && budget > 0;
@@ -602,6 +824,7 @@ impl Session {
                 seams_repaired += 1;
             }
         }
+        lap("seam rewrites");
         self.truncate(prompt.len());
 
         for &i in &used {
@@ -626,6 +849,7 @@ impl Session {
             outline: parts,
             plan_tokens,
             seams_repaired,
+            estimated_words,
             ..output(text, stop_reason, cached_tokens, gen_start)
         }))
     }
@@ -653,8 +877,8 @@ mod tests {
     #[test]
     fn the_shared_text_continues_the_request() {
         let parts = vec!["Why".to_string(), "How".to_string()];
-        let request = outline_request(4);
-        let shared = shared_text(4, &parts);
+        let request = outline_request(4, None);
+        let shared = shared_text(4, None, &parts);
         assert!(shared.starts_with(&format!("{request} Why\n2. How\n\n")), "{shared}");
         assert_eq!(part_header(1, &parts), "\n\n## 2. How\n");
     }
@@ -922,6 +1146,76 @@ mod tests {
         };
         let (out, _) = run(Scripted::new(pets, 16), "Pets?", single, 1000, &[]);
         assert_eq!(out.text, " Cats, dogs and birds.");
+    }
+
+    #[test]
+    fn a_plan_is_fitted_to_the_length_of_the_answer() {
+        // Too short for a plan; then more parts, and longer ones, the longer the answer.
+        assert_eq!(Sizing::new(149, 16), None);
+        let short = Sizing::new(150, 16).unwrap();
+        assert_eq!((short.parts, short.part_words, short.plan_tokens(), short.chunk_tokens()), (4, 40, 80, 79));
+        let medium = Sizing::new(600, 16).unwrap();
+        assert_eq!((medium.parts, medium.part_words), (8, 80));
+        let long = Sizing::new(6000, 16).unwrap();
+        assert_eq!((long.parts, long.part_words, long.chunk_tokens()), (8, 750, 1500));
+        assert_eq!(Sizing::new(6000, 3).unwrap().parts, 3);
+
+        assert_eq!((calibrated(10), calibrated(130), calibrated(1000)), (60, 780, 1800));
+
+        // The number counts once it is known to be whole.
+        assert_eq!(parse_estimate(" 30", false), None);
+        assert_eq!(parse_estimate(" 300 words", false), Some(Some(300)));
+        assert_eq!(parse_estimate(" 300", true), Some(Some(300)));
+        assert_eq!(parse_estimate(" 1,200-1,500", false), Some(Some(1200)));
+        assert_eq!(parse_estimate(" 2k words", false), Some(Some(2000)));
+        assert_eq!(parse_estimate(" 1.5 thousand", false), Some(None));
+        assert_eq!(parse_estimate(" three", false), Some(None));
+        assert_eq!(parse_estimate("", true), Some(None));
+
+        let sizing = Sizing::new(600, 16).unwrap();
+        let request = outline_request(16, Some(&sizing));
+        assert!(request.starts_with(&format!("{ESTIMATE_REQUEST} 600\nOutline")), "{request}");
+        assert!(request.contains("at most 8 lines") && request.ends_with("\n1."), "{request}");
+        assert!(shared_text(16, Some(&sizing), &["Why".to_string()]).contains("in about 80 words of plain prose"));
+    }
+
+    #[test]
+    fn an_adaptive_plan_asks_for_the_length_first() {
+        let par = ParallelParams {
+            adaptive: true,
+            ..ParallelParams::default()
+        };
+        fn long(text: &str) -> Option<u8> {
+            follow(text, "## 3. Birds\n", "Birds sing. They fly on and on. They nest in trees and hedges. They eat.")
+                .or_else(|| follow(text, "## 2. Dogs\n", "Dogs bark. They run."))
+                .or_else(|| follow(text, "## 1. Cats\n", "Cats purr. They nap.\n\n## 2. Dogs"))
+                .or_else(|| follow(text, "sentence.\n1.", " Cats\n2. Dogs\n3. Birds\n\nThe"))
+                .or_else(|| follow(text, "of my answer:", " 600 words"))
+                .flatten()
+        }
+        let (out, session) = run(Scripted::new(long, 16), "Pets?", par.clone(), 1000, &[]);
+        assert_eq!((out.estimated_words, out.outline.len()), (Some(600), 3));
+        // The birds go on when the cats and the dogs are done: half as long again as the
+        // longer of those, and then to the end of their sentence.
+        let birds = "Birds sing. They fly on and on. They nest in trees and hedges.";
+        assert_eq!(out.text, format!("Cats purr. They nap.\n\nDogs bark. They run.\n\n{birds}"));
+        assert_eq!(out.stop_reason, StopReason::MaxTokens);
+        assert_eq!(session.tokens().len(), "Pets?".len());
+
+        // A short answer is written as usual, with no outline at all.
+        fn short(text: &str) -> Option<u8> {
+            follow(text, "of my answer:", " 40 words").or_else(|| follow(text, "Pets?", " Cats, dogs and birds.")).flatten()
+        }
+        let (out, session) = run(Scripted::new(short, 16), "Pets?", par.clone(), 1000, &[]);
+        assert_eq!((out.text.as_str(), out.outline.len(), out.plan_tokens), (" Cats, dogs and birds.", 0, 0));
+        assert_eq!(session.tokens().len(), "Pets? Cats, dogs and birds.".len());
+
+        // Without a number the plan is the usual one.
+        fn wordy(text: &str) -> Option<u8> {
+            follow(text, "of my answer:", " as long as it takes").or_else(|| Some(pets(text))).flatten()
+        }
+        let (out, _) = run(Scripted::new(wordy, 16), "Pets?", par, 1000, &[]);
+        assert_eq!((out.estimated_words, out.outline.len()), (None, 3));
     }
 
     #[test]

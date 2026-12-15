@@ -1,6 +1,7 @@
 //! OpenAI-compatible request and response types.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use magma::grammar::Grammar;
 use magma::sampler::SamplerParams;
@@ -545,6 +546,61 @@ impl Usage {
     }
 }
 
+/// How long the server took, in the shape llama.cpp reports it, which clients read to show
+/// speeds as the server measured them. Sent next to `usage` and in the chunk that ends a
+/// stream.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq)]
+pub struct Timings {
+    /// Prompt tokens taken from the KV cache.
+    pub cache_n: usize,
+    /// Prompt tokens that were evaluated.
+    pub prompt_n: usize,
+    pub prompt_ms: f64,
+    pub prompt_per_token_ms: f64,
+    pub prompt_per_second: f64,
+    /// Tokens of the reply.
+    pub predicted_n: usize,
+    pub predicted_ms: f64,
+    pub predicted_per_token_ms: f64,
+    pub predicted_per_second: f64,
+}
+
+impl Timings {
+    pub fn new(usage: Usage, prompt_time: Duration, generate_time: Duration) -> Self {
+        let cache_n = usage.prompt_tokens_details.cached_tokens;
+        let prompt_n = usage.prompt_tokens.saturating_sub(cache_n);
+        let predicted_n = usage.completion_tokens;
+        let (prompt_ms, predicted_ms) = (
+            prompt_time.as_secs_f64() * 1e3,
+            generate_time.as_secs_f64() * 1e3,
+        );
+        // Rates of nothing, or over no time, are 0: JSON has no other number for them.
+        let ratio = |a: f64, b: f64| if a > 0.0 && b > 0.0 { a / b } else { 0.0 };
+        Self {
+            cache_n,
+            prompt_n,
+            prompt_ms,
+            prompt_per_token_ms: ratio(prompt_ms, prompt_n as f64),
+            prompt_per_second: ratio(prompt_n as f64 * 1e3, prompt_ms),
+            predicted_n,
+            predicted_ms,
+            predicted_per_token_ms: ratio(predicted_ms, predicted_n as f64),
+            predicted_per_second: ratio(predicted_n as f64 * 1e3, predicted_ms),
+        }
+    }
+
+    /// `response` with these timings as its `timings` field.
+    pub fn attach(self, mut response: Value) -> Value {
+        if let Some(object) = response.as_object_mut() {
+            object.insert(
+                "timings".into(),
+                serde_json::to_value(self).expect("timings serialize"),
+            );
+        }
+        response
+    }
+}
+
 /// Which endpoint a response is for; decides the JSON shapes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Endpoint {
@@ -890,6 +946,31 @@ mod tests {
         let usage = meta.usage_chunk(Usage::new(1, 1, 0));
         assert_eq!(usage["choices"].as_array().unwrap().len(), 0);
         assert_eq!(usage["object"], "chat.completion.chunk");
+
+        let timings = Timings::new(
+            Usage::new(10, 20, 4),
+            Duration::from_millis(30),
+            Duration::from_millis(500),
+        );
+        let last = timings.attach(meta.finish_chunk("stop"));
+        assert_eq!(last["choices"][0]["finish_reason"], "stop");
+        assert_eq!(
+            last["timings"],
+            serde_json::json!({
+                "cache_n": 4, "prompt_n": 6, "prompt_ms": 30.0, "prompt_per_token_ms": 5.0, "prompt_per_second": 200.0,
+                "predicted_n": 20, "predicted_ms": 500.0, "predicted_per_token_ms": 25.0, "predicted_per_second": 40.0,
+            })
+        );
+        // Nothing evaluated, nothing written: the rates are 0, not NaN.
+        let idle = Timings::new(Usage::new(4, 0, 4), Duration::ZERO, Duration::ZERO);
+        assert_eq!(
+            (
+                idle.prompt_per_second,
+                idle.predicted_per_second,
+                idle.predicted_per_token_ms
+            ),
+            (0.0, 0.0, 0.0)
+        );
 
         let meta = ResponseMeta {
             endpoint: Endpoint::Completion,

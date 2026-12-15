@@ -124,6 +124,7 @@ enabled = false
 max_chunks = 8              # parts written side by side
 chunk_tokens = 192          # the most tokens of one part
 plan_tokens = 160           # the most tokens of the outline
+adaptive = false            # size the plan by the length the model expects its answer to have
 repair = true               # rewrite openings that do not follow the previous part
 ```
 

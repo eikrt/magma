@@ -159,6 +159,8 @@ async fn chat_completion_returns_the_reply_and_usage() {
     assert_eq!(body["usage"]["prompt_tokens"], 5);
     assert_eq!(body["usage"]["completion_tokens"], 27);
     assert_eq!(body["usage"]["total_tokens"], 32);
+    assert_eq!(body["timings"]["predicted_n"], 27);
+    assert_eq!(body["timings"]["prompt_n"], 5);
     assert!(body["id"].as_str().unwrap().starts_with("chatcmpl-"));
 }
 
@@ -213,6 +215,12 @@ async fn chat_stream_emits_role_text_finish_usage_and_done() {
     assert_eq!(events[n - 2]["choices"][0]["delta"], json!({}));
     assert_eq!(events[n - 1]["choices"], json!([]));
     assert_eq!(events[n - 1]["usage"]["completion_tokens"], 4);
+    // Both closing chunks say how fast the reply was written, as llama.cpp does.
+    for last in &events[n - 2..] {
+        assert_eq!(last["timings"]["predicted_n"], 4);
+        assert!(last["timings"]["predicted_per_second"].as_f64().unwrap() > 0.0);
+    }
+    assert!(events[..n - 2].iter().all(|e| e.get("timings").is_none()));
 
     // Without include_usage there is no usage chunk.
     let (_, body) = send(

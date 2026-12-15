@@ -62,6 +62,8 @@ pub struct Parallel {
     pub plan_tokens: usize,
     /// Check the places where parts meet and write again what does not fit.
     pub repair: bool,
+    /// Fit the plan to the length that the model expects its answer to have.
+    pub adaptive: bool,
 }
 
 impl Default for Parallel {
@@ -73,6 +75,7 @@ impl Default for Parallel {
             chunk_tokens: p.chunk_tokens,
             plan_tokens: p.plan_tokens,
             repair: p.repair,
+            adaptive: p.adaptive,
         }
     }
 }
@@ -85,6 +88,7 @@ impl Parallel {
             chunk_tokens: self.chunk_tokens,
             plan_tokens: self.plan_tokens,
             repair: self.repair,
+            adaptive: self.adaptive,
         }
     }
 }
@@ -153,10 +157,11 @@ mod tests {
 
         assert_eq!(c.parallel(), None);
         assert_eq!(Config::parse("[parallel]\nmax_chunks = 4").unwrap().parallel(), None);
-        let on = Config::parse("[parallel]\nenabled = true\nmax_chunks = 4\nrepair = false").unwrap();
+        let on = Config::parse("[parallel]\nenabled = true\nmax_chunks = 4\nrepair = false\nadaptive = true").unwrap();
         let expected = ParallelParams {
             max_chunks: 4,
             repair: false,
+            adaptive: true,
             ..ParallelParams::default()
         };
         assert_eq!(on.parallel(), Some(expected));

@@ -9,7 +9,7 @@
 # `max_completion_tokens` and for `magma run` without `-n`. Reasoning counts towards it.
 # Unset, a server reply may fill the rest of the context and `magma run` writes up to 128
 # tokens.
-max_tokens = 4096
+max_tokens = 65536
 # How much the model reasons before it answers, for chat requests to the server that set
 # neither `reasoning_effort` nor `enable_thinking`: "none" (or "off") for not at all,
 # otherwise a level the model's chat template knows, such as "low", "medium" or "high".
@@ -39,14 +39,24 @@ max_draft = 7
 # outlines in a single line, are generated as usual.
 # Overridden by `--parallel N` on the command line (the most parts; 0 turns it off) and by
 # a `parallel` field (true or false) in a server request.
-enabled = false
+enabled = true 
 # The most parts written side by side. Backends use at most 16.
 max_chunks = 8
 # The most tokens of one part. A part that reaches it is cut, and with `repair` brought to
 # the end of its sentence.
-chunk_tokens = 192
+chunk_tokens = 4096
 # The most tokens of the outline, which is not part of the output.
-plan_tokens = 160
+plan_tokens = 320
+# Fit the plan to the answer: the model first says how many words its answer will have,
+# which costs a few steps. From that follow the number of parts (few for a short answer,
+# since every part costs a line of outline first, and at most 8), a short outline of headings, and the
+# length of a part, which is then cut at twice what was planned, or at `chunk_tokens` if
+# that is less. Models say fewer words than they write, so the number is scaled up (six
+# times, by at most 800 words). An answer of fewer than 150 words after that is written as
+# usual, without an outline.
+# `max_chunks`, `chunk_tokens` and `plan_tokens` remain the upper limits. Without it, or
+# when the model names no number, every answer gets the same plan.
+adaptive = true
 # Check the places where two parts meet by evaluating the finished answer once in order:
 # an opening that is very unlikely after the text before it is written again. Without it
 # the parts are joined as they are.

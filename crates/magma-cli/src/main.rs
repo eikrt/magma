@@ -77,6 +77,10 @@ enum Command {
         /// them: what a step of speculative decoding costs.
         #[arg(long, default_value_t = 1)]
         batch: usize,
+        /// Measure instead what a step of planned parallel decoding costs for every number
+        /// of parts: `-n` steps of each width after the prompt.
+        #[arg(long)]
+        branches: bool,
     },
     /// Print the most likely next tokens after a prompt, with their probabilities.
     Top {
@@ -192,7 +196,14 @@ fn main() -> Result<()> {
             backend,
             profile,
             batch,
-        } => bench(&model, prompt_tokens, gen_tokens, ctx, backend, profile, batch),
+            branches,
+        } => {
+            if branches {
+                bench_branches(&model, prompt_tokens, gen_tokens, ctx, backend)
+            } else {
+                bench(&model, prompt_tokens, gen_tokens, ctx, backend, profile, batch)
+            }
+        }
         Command::Top {
             model,
             prompt,
@@ -339,6 +350,9 @@ fn run(args: RunArgs) -> Result<()> {
             out.plan_tokens,
             out.seams_repaired
         );
+        if let Some(words) = out.estimated_words {
+            eprintln!("  fitted to an answer of about {words} words");
+        }
         for (i, line) in out.outline.iter().enumerate() {
             eprintln!("  {}. {line}", i + 1);
         }
@@ -524,6 +538,72 @@ fn verify(path: &PathBuf, prompt: &str, steps: usize, tolerance: f32) -> Result<
     anyhow::ensure!(failures == 0, "{failures} comparison(s) failed");
     anyhow::ensure!(issues == 0, "Vulkan validation reported {issues} problem(s)");
     println!("OK");
+    Ok(())
+}
+
+/// Time steps of planned parallel decoding: one token of each of `width` branches after a
+/// shared prompt, for every width the backend allows.
+fn bench_branches(path: &PathBuf, prompt_tokens: usize, steps: usize, ctx: usize, kind: BackendKind) -> Result<()> {
+    let model = open_model(path)?;
+    let mut backend = make_backend(kind, &model, ctx)?;
+    let max = backend.max_branches();
+    anyhow::ensure!(max > 0, "this backend cannot evaluate branches for this model");
+    anyhow::ensure!(prompt_tokens >= 1 && steps >= 4, "the prompt needs a token and a width at least four steps");
+    anyhow::ensure!(prompt_tokens + max * steps <= ctx, "prompt and {max} branches of {steps} tokens exceed the context");
+
+    let text = "The history of computing is a story of abstraction layered upon abstraction. ";
+    let unit = model.tokenizer.encode(text, false, false);
+    let filler = |i: usize| unit[i % unit.len()];
+    let prompt: Vec<u32> = (0..prompt_tokens).map(filler).collect();
+    backend.eval(&prompt[..1])?;
+    backend.truncate(0);
+    for chunk in prompt.chunks(backend.max_batch()) {
+        backend.eval(chunk)?;
+    }
+    backend.checkpoint();
+
+    let median = |times: &mut [f64]| {
+        times.sort_by(f64::total_cmp);
+        times[times.len() / 2]
+    };
+    // A step of ordinary decoding, for comparison.
+    let mut times: Vec<f64> = Vec::new();
+    for i in 0..steps {
+        let start = std::time::Instant::now();
+        backend.eval(&[filler(i)])?;
+        times.push(start.elapsed().as_secs_f64() * 1e3);
+    }
+    backend.truncate(prompt_tokens);
+    let single = median(&mut times);
+    println!("{}: {prompt_tokens} shared tokens, {steps} steps per width; times are medians", backend.name());
+    println!("ordinary decoding: {single:.2} ms per token = {:.1} tok/s", 1e3 / single);
+    println!("parts   ms/step (first quarter, last quarter)   ms/token   tok/s   against ordinary");
+    for width in 1..=max {
+        let mut times = Vec::new();
+        for step in 0..steps {
+            let tokens: Vec<magma::backend::BranchToken> = (0..width)
+                .map(|b| magma::backend::BranchToken {
+                    token: filler(step + b),
+                    branch: b as u32 + 1,
+                    parent: 0,
+                    position: prompt_tokens + step,
+                })
+                .collect();
+            let start = std::time::Instant::now();
+            backend.eval_branches(prompt_tokens, &tokens, width)?;
+            times.push(start.elapsed().as_secs_f64() * 1e3);
+        }
+        backend.truncate(prompt_tokens);
+        let quarter = (steps / 4).max(1);
+        let (first, last) = (median(&mut times[..quarter].to_vec()), median(&mut times[steps - quarter..].to_vec()));
+        let all = median(&mut times);
+        println!(
+            "{width:>5}   {all:>7.2} ({first:>6.2}, {last:>6.2})                    {:>8.2}   {:>5.1}   {:>4.2}x",
+            all / width as f64,
+            width as f64 * 1e3 / all,
+            width as f64 * single / all
+        );
+    }
     Ok(())
 }
 

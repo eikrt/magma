@@ -84,6 +84,9 @@ pub struct GenerateOutput {
     pub outline: Vec<String>,
     pub plan_tokens: usize,
     pub seams_repaired: usize,
+    /// The length in words that the model expected its answer to have, if it was asked
+    /// (see [`ParallelParams::adaptive`]) and said so.
+    pub estimated_words: Option<usize>,
 }
 
 pub struct Session {
@@ -238,6 +241,7 @@ impl Session {
                 outline: Vec::new(),
                 plan_tokens: 0,
                 seams_repaired: 0,
+                estimated_words: None,
             });
         };
         let gen_start = Instant::now();
@@ -409,6 +413,7 @@ impl Session {
             outline: Vec::new(),
             plan_tokens: 0,
             seams_repaired: 0,
+            estimated_words: None,
         })
     }
 }

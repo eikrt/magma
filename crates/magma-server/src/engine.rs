@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use magma::backend::Backend;
 use magma::session::{GenerateParams, Session, StopReason};
@@ -27,6 +28,9 @@ pub enum Event {
         prompt_tokens: usize,
         completion_tokens: usize,
         cached_tokens: usize,
+        /// Time spent evaluating the prompt, and then writing the reply.
+        prompt_time: Duration,
+        generate_time: Duration,
     },
     /// Generation failed; always the last event.
     Failed(ApiError),
@@ -115,6 +119,8 @@ fn work(mut session: Session, tokenizer: &Tokenizer, queue: Receiver<Job>) {
                 prompt_tokens: out.prompt_tokens,
                 completion_tokens: out.tokens.len(),
                 cached_tokens: out.cached_tokens,
+                prompt_time: out.prompt_time,
+                generate_time: out.generate_time,
             },
             Err(magma::Error::InvalidInput(message)) => Event::Failed(ApiError::invalid(message)),
             Err(e) => {
