@@ -8,6 +8,7 @@
 //! cache where it left it.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -87,6 +88,8 @@ impl Queue {
 struct Shared {
     queue: Mutex<Queue>,
     changed: Condvar,
+    /// Set by [`Engine::stop`]: generations in progress end at their next step.
+    stopping: AtomicBool,
 }
 
 /// Handle to the worker threads.
@@ -141,6 +144,7 @@ impl Engine {
                 closed: false,
             }),
             changed: Condvar::new(),
+            stopping: AtomicBool::new(false),
         })
     }
 
@@ -183,13 +187,24 @@ impl Engine {
     }
 }
 
-impl Drop for Engine {
-    fn drop(&mut self) {
-        // Closing the queue ends the worker loops; joining lets them release the GPU cleanly.
+impl Engine {
+    /// Stop generating, for shutting down: no further request is accepted, queued ones are
+    /// dropped (their channels close without a last event), and generations in progress end
+    /// at their next step as cancelled.
+    pub fn stop(&self) {
+        self.shared.stopping.store(true, Ordering::Relaxed);
         if let Ok(mut queue) = self.shared.queue.lock() {
             queue.closed = true;
+            queue.jobs.clear();
         }
         self.shared.changed.notify_all();
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // Stopping ends the worker loops; joining lets them release the GPU cleanly.
+        self.stop();
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
@@ -233,7 +248,7 @@ fn work(slot: usize, mut session: Session, control: Option<SlotControl>, tokeniz
             if let Some(c) = &control {
                 c.set_busy(true);
             }
-            let last = serve(slot, &mut session, tokenizer, &prompt, &params, &events);
+            let last = serve(slot, &mut session, tokenizer, &prompt, &params, &events, &shared.stopping);
             if let Some(c) = &control {
                 c.set_busy(false);
             }
@@ -255,9 +270,12 @@ fn serve(
     prompt: &[TokenId],
     params: &GenerateParams,
     events: &mpsc::Sender<Event>,
+    stopping: &AtomicBool,
 ) -> Event {
     let result = session.generate(tokenizer, prompt, params, |text| {
-        if text.is_empty() {
+        if stopping.load(Ordering::Relaxed) {
+            false
+        } else if text.is_empty() {
             !events.is_closed()
         } else {
             events.blocking_send(Event::Text(text.to_string())).is_ok()

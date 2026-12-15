@@ -35,8 +35,6 @@ const MAX_ROWS: usize = MAX_BATCH;
 /// about as much as one of eight (`magma bench --branches` shows it).
 const TOKEN_GROUP: usize = 4;
 
-/// Saved recurrent states kept for going back to an earlier position.
-const MAX_CHECKPOINTS: usize = 3;
 
 /// `[position][pair][cos, sin]` rotation table, scaled by `scale`.
 pub fn rope_table(rope: &ops::Rope, n_positions: usize) -> Vec<f32> {
@@ -859,9 +857,10 @@ impl VkBackend {
             return;
         }
         r.checkpoints.retain(|(at, _)| *at < n_past);
-        // Reuse the oldest checkpoint's memory once there are enough of them.
-        let buffer = if r.checkpoints.len() >= MAX_CHECKPOINTS {
-            Ok(r.checkpoints.remove(0).1)
+        // Reuse a checkpoint's memory once there are enough of them: the most crowded one's.
+        let buffer = if r.checkpoints.len() >= super::MAX_CHECKPOINTS {
+            let crowded = super::crowded_checkpoint(r.checkpoints.iter().map(|(at, _)| *at)).unwrap_or(0);
+            Ok(r.checkpoints.remove(crowded).1)
         } else {
             Buffer::new(&self.gpu, r.len.max(1) as u64 * 4, Placement::Device)
         };

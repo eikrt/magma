@@ -7,6 +7,31 @@ pub mod vk;
 use crate::error::Result;
 use crate::tokenizer::TokenId;
 
+/// Saved recurrent states a backend keeps per sequence for going back to an earlier
+/// position.
+pub const MAX_CHECKPOINTS: usize = 8;
+
+/// Which checkpoint to give up when there are [`MAX_CHECKPOINTS`] and another is taken:
+/// the one closest after its predecessor (the first one's predecessor is the start), the
+/// earliest of those. `positions` are in increasing order.
+///
+/// Dropping the oldest instead would leave only the latest positions: the ones taken every
+/// few tokens while guessing ahead during generation push out those in the prompt, and a
+/// next prompt that differs anywhere before the reply is then read again from the start.
+/// This way the closely spaced ones replace each other and the rest stay spread out.
+pub fn crowded_checkpoint(positions: impl IntoIterator<Item = usize>) -> Option<usize> {
+    let mut before = 0;
+    let mut best: Option<(usize, usize)> = None;
+    for (i, at) in positions.into_iter().enumerate() {
+        let gap = at.saturating_sub(before);
+        if best.is_none_or(|(_, g)| gap < g) {
+            best = Some((i, gap));
+        }
+        before = at;
+    }
+    best.map(|(i, _)| i)
+}
+
 pub trait Backend: Send {
     /// Evaluate `tokens` at the positions following what is already cached, append them to
     /// the cache, and return the logits (one per vocabulary entry) for the last token.
@@ -28,7 +53,8 @@ pub trait Backend: Send {
     fn truncate(&mut self, n: usize);
 
     /// Make the current position one that [`Backend::truncate`] can return to exactly.
-    /// Only models with recurrent layers need this; a few recent checkpoints are kept.
+    /// Only models with recurrent layers need this; [`MAX_CHECKPOINTS`] are kept, spread
+    /// over the cache (see [`crowded_checkpoint`]).
     fn checkpoint(&mut self) {}
 
     /// Whether [`Backend::truncate`] can only return to positions saved with
@@ -224,4 +250,32 @@ pub(crate) fn check_eval_args(
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_most_crowded_checkpoint_is_given_up() {
+        assert_eq!(crowded_checkpoint([]), None);
+        // The one closest after its predecessor; the first one's is the start.
+        assert_eq!(crowded_checkpoint([100, 200, 210, 400]), Some(2));
+        assert_eq!(crowded_checkpoint([5, 200, 300]), Some(0));
+        // Evenly spaced: the earliest, so that the recent ones stay dense.
+        assert_eq!(crowded_checkpoint([256, 512, 768]), Some(0));
+
+        // Guessing ahead saves a position every few tokens: those replace each other,
+        // and the ones in the prompt stay.
+        let mut kept = vec![256, 512, 768, 900];
+        for at in (905..2000).step_by(5) {
+            if kept.len() >= MAX_CHECKPOINTS {
+                kept.remove(crowded_checkpoint(kept.iter().copied()).unwrap());
+            }
+            kept.push(at);
+        }
+        assert!(kept.starts_with(&[256, 512, 768]), "{kept:?}");
+        assert!(kept.windows(2).all(|w| w[1] - w[0] <= 400), "spread over the reply too: {kept:?}");
+        assert_eq!(kept.last(), Some(&1995));
+    }
 }

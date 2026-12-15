@@ -98,6 +98,10 @@ pub struct GenerateOutput {
     pub parallel_time: Duration,
 }
 
+/// Tokens of a prompt between the positions a backend that keeps checkpoints is asked to
+/// save while it reads the prompt (`Session::prime_with`).
+const CHECKPOINT_EVERY: usize = 256;
+
 pub struct Session {
     pub(crate) backend: Box<dyn Backend>,
     /// Tokens currently held in the backend's cache, in order.
@@ -166,12 +170,22 @@ impl Session {
         // evaluation resumes there.
         let rest = &prompt[keep..];
         let (head, last) = rest.split_at(rest.len() - usize::from(self.backend.keeps_checkpoints()));
+        // ... and positions along the way: a next prompt that differs somewhere in the
+        // middle (a chat template may render earlier turns differently once a message is
+        // added) is then read again from near there, not from the start.
+        let saves = self.backend.keeps_checkpoints();
+        let mut since = 0;
         let mut logits = Vec::new();
         for chunk in head.chunks(self.backend.max_batch().max(1)) {
             if !keep_going() {
                 return Ok(None);
             }
+            if saves && since >= CHECKPOINT_EVERY {
+                self.backend.checkpoint();
+                since = 0;
+            }
             logits = self.eval(chunk)?;
+            since += chunk.len();
         }
         if !last.is_empty() {
             self.backend.checkpoint();
@@ -643,7 +657,7 @@ mod tests {
             self.n_past
         }
         fn n_ctx(&self) -> usize {
-            100
+            1000
         }
         fn truncate(&mut self, n: usize) {
             if n < self.n_past {
@@ -805,6 +819,17 @@ mod tests {
         assert_eq!(s.prime(&[1, 2, 3, 30]).unwrap().1, 0);
         assert_eq!(s.tokens(), [1, 2, 3, 30]);
         assert_eq!(s.backend().n_past(), 4);
+
+        // A long prompt is saved along the way too, so that one which differs in the
+        // middle is read again from near there.
+        let mut s = Session::new(Box::<Saving>::default());
+        let long: Vec<TokenId> = (0..600).map(|i| i % 40).collect();
+        assert_eq!(s.prime(&long).unwrap().1, 0);
+        let mut other = long.clone();
+        other[300] = 45;
+        assert_eq!(s.prime(&other).unwrap().1, CHECKPOINT_EVERY);
+        other[580] = 45;
+        assert_eq!(s.prime(&other).unwrap().1, 2 * CHECKPOINT_EVERY);
     }
 
     /// A backend with the same logits at every step: token `i` scores `-i`.

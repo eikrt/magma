@@ -523,3 +523,69 @@ async fn slots_serve_requests_side_by_side() {
     assert_eq!(body["choices"][0]["text"], "de");
     assert_eq!(body["timings"]["id_slot"], 1);
 }
+
+/// [`Counting`], slowly: a reply takes long enough to be stopped half-way.
+struct Slow(Counting);
+
+impl Backend for Slow {
+    fn eval(&mut self, tokens: &[TokenId]) -> magma::Result<Vec<f32>> {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        self.0.eval(tokens)
+    }
+    fn n_past(&self) -> usize {
+        self.0.n_past()
+    }
+    fn n_ctx(&self) -> usize {
+        N_CTX
+    }
+    fn truncate(&mut self, n: usize) {
+        self.0.truncate(n);
+    }
+    fn max_batch(&self) -> usize {
+        8
+    }
+    fn name(&self) -> &'static str {
+        "slow"
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_the_engine_ends_a_reply_in_progress() {
+    use magma::session::{GenerateParams, StopReason};
+    use magma_server::engine::Event;
+
+    let texts: Vec<String> = ('a'..='z').map(String::from).chain((26..N_VOCAB).map(|i| format!("<|{i}|>"))).collect();
+    let tokenizer = Arc::new(
+        Tokenizer::from_parts(Vocab {
+            texts,
+            types: (0..N_VOCAB).map(|i| if i < 26 { 1 } else { 3 }).collect(),
+            pre: "gpt-2".into(),
+            eos: Some(26),
+            ..Vocab::default()
+        })
+        .unwrap(),
+    );
+    let engine = Engine::new(tokenizer, Box::new(Slow(Counting { n_past: 0 }))).unwrap();
+    let mut params = GenerateParams::default();
+    params.sampler.temperature = 0.0;
+    // "a" is followed by "b".."z": 25 slow steps unless the reply is stopped.
+    let mut first = engine.submit(vec![0], params.clone(), None).unwrap();
+    let mut queued = engine.submit(vec![0], params.clone(), None).unwrap();
+    assert!(matches!(first.recv().await, Some(Event::Text(_))));
+    engine.stop();
+
+    let mut last = None;
+    while let Some(event) = first.recv().await {
+        last = Some(event);
+    }
+    match last {
+        Some(Event::Done { reason, completion_tokens, .. }) => {
+            assert_eq!(reason, StopReason::Cancelled);
+            assert!(completion_tokens < 20, "{completion_tokens} tokens were written");
+        }
+        other => panic!("the reply ended with {other:?}"),
+    }
+    // What was waiting never starts, and nothing more is accepted.
+    assert!(queued.recv().await.is_none());
+    assert!(engine.submit(vec![0], params, None).is_err());
+}

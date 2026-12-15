@@ -102,6 +102,12 @@ Besides the usual OpenAI fields (`max_tokens`, `temperature`, `top_p`, `seed`, `
 | `enable_thinking`      | Turn reasoning on or off without naming a level.               |
 | `chat_template_kwargs` | Further variables for the chat template.                       |
 
+When streaming, tool calls in Qwen 3.5/4's `<function=…><parameter=…>` notation are sent
+as they are written, as OpenAI streams them (`delta.tool_calls` pieces whose `arguments`
+join up to the call's JSON); calls in other notations are sent whole at the end. A call cut
+off by `max_tokens` ends with `finish_reason: "length"` and its unfinished arguments. A
+client that disconnects stops its generation within a few seconds, also mid-call.
+
 Reasoning is returned as `reasoning_content`. The prompt of the previous request stays in
 the KV cache of its slot, and `usage.prompt_tokens_details.cached_tokens` reports how much
 was reused. Responses carry llama.cpp's `timings`, with `id_slot` when there are several

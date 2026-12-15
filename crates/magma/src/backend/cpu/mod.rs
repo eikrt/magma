@@ -19,8 +19,6 @@ use crate::tokenizer::TokenId;
 
 use ops::Rope;
 
-/// Snapshots of the recurrent state kept for [`Backend::truncate`].
-const MAX_CHECKPOINTS: usize = 3;
 
 /// Branch tokens whose logits one call returns.
 const MAX_BRANCHES: usize = 16;
@@ -826,8 +824,9 @@ impl Backend for CpuBackend {
             return;
         }
         self.checkpoints.retain(|(at, _)| *at < self.n_past);
-        if self.checkpoints.len() == MAX_CHECKPOINTS {
-            self.checkpoints.remove(0);
+        if self.checkpoints.len() >= super::MAX_CHECKPOINTS {
+            let crowded = super::crowded_checkpoint(self.checkpoints.iter().map(|(at, _)| *at)).unwrap_or(0);
+            self.checkpoints.remove(crowded);
         }
         self.checkpoints.push((self.n_past, self.recurrent.clone()));
     }

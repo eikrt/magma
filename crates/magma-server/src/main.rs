@@ -127,10 +127,17 @@ fn main() -> Result<()> {
             n => format!(", {n} slots"),
         };
         eprintln!("serving `{model_id}` (context {n_ctx}{slots}) at http://{addr}/v1");
+        let stopping = state.clone();
         axum::serve(listener, router(state))
-            .with_graceful_shutdown(async {
+            .with_graceful_shutdown(async move {
                 let _ = tokio::signal::ctrl_c().await;
-                eprintln!("shutting down");
+                eprintln!("shutting down (press Ctrl-C again to quit at once)");
+                // Replies in progress end here instead of running to their token limit.
+                stopping.engine.stop();
+                tokio::spawn(async {
+                    let _ = tokio::signal::ctrl_c().await;
+                    std::process::exit(130);
+                });
             })
             .await
             .context("serving")

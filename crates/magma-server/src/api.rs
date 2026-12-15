@@ -7,7 +7,7 @@ use magma::grammar::Grammar;
 use magma::sampler::SamplerParams;
 use magma::session::{GenerateParams, StopReason};
 use magma::template::ChatMessage;
-use magma::tools::ToolCall;
+use magma::tools::{CallDelta, ToolCall};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -770,6 +770,32 @@ impl ResponseMeta {
         )
     }
 
+    /// Chunk with pieces of tool calls as they are written, as OpenAI streams them: a
+    /// call's first piece carries its `id` (from `id`, by the call's index) and name, and
+    /// the `arguments` of its pieces join up to the call's arguments.
+    pub fn call_deltas_chunk(&self, deltas: &[CallDelta], id: impl Fn(usize) -> String) -> Value {
+        let calls = deltas
+            .iter()
+            .map(|d| {
+                let mut call = serde_json::Map::new();
+                call.insert("index".into(), d.index.into());
+                let mut function = serde_json::Map::new();
+                if let Some(name) = &d.name {
+                    call.insert("id".into(), id(d.index).into());
+                    call.insert("type".into(), "function".into());
+                    function.insert("name".into(), name.clone().into());
+                }
+                function.insert("arguments".into(), d.arguments.clone().into());
+                call.insert("function".into(), Value::Object(function));
+                Value::Object(call)
+            })
+            .collect();
+        self.chunk(
+            vec![serde_json::json!({ "index": 0, "delta": { "tool_calls": Value::Array(calls) }, "finish_reason": null })],
+            None,
+        )
+    }
+
     pub fn finish_chunk(&self, finish: &str) -> Value {
         let choice = match self.endpoint {
             Endpoint::Chat => serde_json::json!({ "index": 0, "delta": {}, "finish_reason": finish }),
@@ -966,6 +992,19 @@ mod tests {
         let chunk = meta.tool_calls_chunk(&calls);
         assert_eq!(chunk["choices"][0]["delta"]["tool_calls"][0]["index"], 0);
         assert_eq!(chunk["choices"][0]["delta"]["tool_calls"][0]["function"]["name"], "f");
+
+        // Pieces: the first of a call has its id and name, later ones only arguments.
+        let deltas = [
+            CallDelta { index: 0, name: None, arguments: "1}".into() },
+            CallDelta { index: 1, name: Some("g".into()), arguments: "{".into() },
+        ];
+        let chunk = meta.call_deltas_chunk(&deltas, |i| format!("call_{i}"));
+        let calls = &chunk["choices"][0]["delta"]["tool_calls"];
+        assert_eq!(calls[0], serde_json::json!({"index": 0, "function": {"arguments": "1}"}}));
+        assert_eq!(
+            calls[1],
+            serde_json::json!({"index": 1, "id": "call_1", "type": "function", "function": {"name": "g", "arguments": "{"}})
+        );
     }
 
     #[test]

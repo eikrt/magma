@@ -11,7 +11,7 @@ pub mod engine;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Bytes;
@@ -24,7 +24,7 @@ use magma::template::ChatTemplate;
 use magma::tokenizer::{TokenId, Tokenizer};
 use magma::grammar::{Constraint, Trigger};
 use magma::reasoning::{self, ThinkStream};
-use magma::tools::{self, ToolCall, ToolStream};
+use magma::tools::{self, CallDelta, ToolCall, ToolStream};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -261,19 +261,61 @@ impl Reply {
         (reasoning, text)
     }
 
-    /// The remaining reasoning and text and the tool calls, once generation is over.
-    fn finish(&mut self) -> (String, String, Vec<ToolCall>) {
+    /// Pieces of tool calls written so far, to stream.
+    fn deltas(&mut self) -> Vec<CallDelta> {
+        self.tools.as_mut().map(ToolStream::take_deltas).unwrap_or_default()
+    }
+
+    /// The id of the reply's `index`th call.
+    fn call_id(&self, index: usize) -> String {
+        format!("{}{index}", self.call_id_prefix)
+    }
+
+    /// What is left once generation is over.
+    fn finish(&mut self) -> Finished {
         let held = self.think.as_mut().map(ThinkStream::finish).unwrap_or_default();
         let Some(mut stream) = self.tools.take() else {
-            return (held.reasoning, held.content, Vec::new());
+            return Finished { reasoning: held.reasoning, text: held.content, ..Default::default() };
         };
         let mut text = stream.push(&held.content);
-        let (rest, mut calls) = stream.finish();
-        text.push_str(&rest);
-        for (i, call) in calls.iter_mut().enumerate() {
-            call.id = format!("{}{i}", self.call_id_prefix);
+        let mut end = stream.end();
+        text.push_str(&end.text);
+        for (i, call) in end.calls.iter_mut().enumerate() {
+            call.id = self.call_id(i);
         }
-        (held.reasoning, text, calls)
+        Finished {
+            reasoning: held.reasoning,
+            text,
+            calls: end.calls,
+            deltas: end.deltas,
+            announced: end.announced,
+            unfinished: end.unfinished,
+        }
+    }
+}
+
+/// The end of a reply (see [`Reply::finish`] and [`tools::StreamEnd`]).
+#[derive(Default)]
+struct Finished {
+    reasoning: String,
+    text: String,
+    calls: Vec<ToolCall>,
+    /// Pieces of calls not streamed yet.
+    deltas: Vec<CallDelta>,
+    /// Calls already announced in pieces: these are not sent again whole.
+    announced: usize,
+    /// The text of a call that was begun and never finished.
+    unfinished: Option<String>,
+}
+
+impl Finished {
+    /// `tool_calls` when the reply ends in calls that can be made, else what stopped it.
+    fn finish_reason(&self, reason: magma::session::StopReason) -> &'static str {
+        if !self.calls.is_empty() && self.unfinished.is_none() {
+            "tool_calls"
+        } else {
+            finish_reason(reason)
+        }
     }
 }
 
@@ -306,7 +348,10 @@ async fn respond(
         params.max_tokens = params.max_tokens.min(limit);
     }
     // A model that reasons first does so as usual; the plan is made for the answer after it.
-    if options.parallel.unwrap_or(state.parallel) {
+    // Never with tools: an answer written in parts cannot make a call (the parts are prose,
+    // and a call would be cut at a part's end), and a model given tools is expected to act.
+    // A constraint rules a plan out anyway, but not every call notation has one.
+    if options.parallel.unwrap_or(state.parallel) && plan.tool_names.is_empty() {
         params.parallel = Some(state.parallel_params.clone());
         if plan.reasoning == Some(true) {
             params.plan_after = Some(reasoning::CLOSE.to_string());
@@ -373,15 +418,24 @@ async fn respond(
                 }
             }
             while let Some(event) = events.recv().await {
+                // Nothing may be sent for a while (a call in a notation that is only parsed
+                // at the end); a client that is gone must still stop the generation.
+                if tx.is_closed() {
+                    return;
+                }
                 let sent = match event {
                     Event::Text(text) => {
                         let (reasoning, text) = reply.push(text);
+                        let deltas = reply.deltas();
                         let mut sent = Ok(());
                         if !reasoning.is_empty() {
                             sent = send(meta.reasoning_chunk(&reasoning)).await;
                         }
                         if sent.is_ok() && !text.is_empty() {
                             sent = send(meta.text_chunk(&text)).await;
+                        }
+                        if sent.is_ok() && !deltas.is_empty() {
+                            sent = send(meta.call_deltas_chunk(&deltas, |i| reply.call_id(i))).await;
                         }
                         sent
                     }
@@ -397,18 +451,22 @@ async fn respond(
                         parallel_tokens,
                         parallel_time,
                     } => {
-                        let (reasoning, rest, calls) = reply.finish();
-                        let mut finish = finish_reason(reason);
+                        let end = reply.finish();
+                        let finish = end.finish_reason(reason);
                         let mut sent = Ok(());
-                        if !reasoning.is_empty() {
-                            sent = send(meta.reasoning_chunk(&reasoning)).await;
+                        if !end.reasoning.is_empty() {
+                            sent = send(meta.reasoning_chunk(&end.reasoning)).await;
                         }
-                        if sent.is_ok() && !rest.is_empty() {
-                            sent = send(meta.text_chunk(&rest)).await;
+                        if sent.is_ok() && !end.text.is_empty() {
+                            sent = send(meta.text_chunk(&end.text)).await;
                         }
-                        if sent.is_ok() && !calls.is_empty() {
-                            finish = "tool_calls";
-                            sent = send(meta.tool_calls_chunk(&calls)).await;
+                        if sent.is_ok() && !end.deltas.is_empty() {
+                            sent = send(meta.call_deltas_chunk(&end.deltas, |i| reply.call_id(i))).await;
+                        }
+                        // Calls that were not streamed in pieces go out whole. An unfinished
+                        // one was streamed; the client has what there is of it.
+                        if sent.is_ok() && end.announced == 0 && !end.calls.is_empty() {
+                            sent = send(meta.tool_calls_chunk(&end.calls)).await;
                         }
                         let usage = Usage::new(prompt_tokens, completion_tokens, cached_tokens);
                         let timings = Timings::new(usage, prompt_time, generate_time)
@@ -431,7 +489,8 @@ async fn respond(
             let _ = tx.send(Ok(SseEvent::default().data("[DONE]"))).await;
         });
         return Ok(Sse::new(ReceiverStream::new(rx))
-            .keep_alive(KeepAlive::default())
+            // Also how soon a client that went away is noticed while nothing else is sent.
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(5)))
             .into_response());
     }
 
@@ -456,10 +515,13 @@ async fn respond(
                 parallel_tokens,
                 parallel_time,
             } => {
-                let (reasoning, rest, calls) = reply.finish();
-                thoughts.push_str(&reasoning);
-                text.push_str(&rest);
-                let finish = if calls.is_empty() { finish_reason(reason) } else { "tool_calls" };
+                let end = reply.finish();
+                let finish = end.finish_reason(reason);
+                thoughts.push_str(&end.reasoning);
+                text.push_str(&end.text);
+                // Without a stream, an unfinished call is text, as it was written.
+                text.push_str(end.unfinished.as_deref().unwrap_or(""));
+                let calls = end.calls;
                 let usage = Usage::new(prompt_tokens, completion_tokens, cached_tokens);
                 let timings = Timings::new(usage, prompt_time, generate_time)
                     .slot(several.then_some(slot))
