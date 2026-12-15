@@ -577,6 +577,7 @@ struct RopeParams {
     n_rot: u32,
     pos0: u32,
     adjacent: u32,
+    pos_at: u32,
 }
 
 #[repr(C)]
@@ -596,6 +597,8 @@ struct AttnScoresParams {
     n_past: u32,
     s_stride: u32,
     scale: f32,
+    base: u32,
+    parents_at: u32,
 }
 
 #[repr(C)]
@@ -673,6 +676,7 @@ struct DeltaParams {
     v_off: u32,
     v_stride: u32,
     scale: f32,
+    t_off: u32,
 }
 
 /// Where a run of token rows lives inside a buffer of f32 elements.
@@ -782,8 +786,8 @@ impl Kernels {
             matmul,
             matmul_batch,
             rmsnorm: Kernel::new(gpu, "rmsnorm", 3, size_of::<RmsNormParams>(), None)?,
-            rope: Kernel::new(gpu, "rope", 3, size_of::<RopeParams>(), None)?,
-            attn_scores: Kernel::new(gpu, "attn_scores", 3, size_of::<AttnScoresParams>(), None)?,
+            rope: Kernel::new(gpu, "rope", 4, size_of::<RopeParams>(), None)?,
+            attn_scores: Kernel::new(gpu, "attn_scores", 4, size_of::<AttnScoresParams>(), None)?,
             attn_softmax: Kernel::new(gpu, "attn_softmax", 1, size_of::<AttnSoftmaxParams>(), None)?,
             attn_mix: Kernel::new(gpu, "attn_mix", 3, size_of::<AttnMixParams>(), None)?,
             swiglu: Kernel::new(gpu, "swiglu", 2, size_of::<SwigluParams>(), None)?,
@@ -806,9 +810,10 @@ impl Kernels {
         if n_tok == 0 || w.n_out == 0 {
             return;
         }
-        // Batches use the kernels that share weight decoding between tokens; single tokens
-        // the ones that share activation loads between rows.
-        let batch = n_tok as u32 >= MATMUL_BATCH.1;
+        // Batches use the kernels that share weight decoding between tokens, also when they
+        // are smaller than a workgroup's share of tokens; single tokens the ones that share
+        // activation loads between rows.
+        let batch = n_tok >= 2;
         let ((rows, toks, sets), kernel) = if batch {
             (MATMUL_BATCH, &self.matmul_batch[w.layout.kernel])
         } else {
@@ -895,6 +900,26 @@ impl Kernels {
         pos0: usize,
         n_tok: usize,
     ) {
+        self.rope_at(rec, src, table, dst, n_heads, head_dim, n_rot, kind, pos0, None, n_tok);
+    }
+
+    /// [`Kernels::rope`], where with `positions` token `t` is at the position that this
+    /// buffer of integers holds at the given index plus `t`, instead of at `pos0 + t`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_at(
+        &self,
+        rec: &Recorder<'_>,
+        src: Rows<'_>,
+        table: &Buffer,
+        dst: Rows<'_>,
+        n_heads: usize,
+        head_dim: usize,
+        n_rot: usize,
+        kind: RopeKind,
+        pos0: usize,
+        positions: Option<(&Buffer, usize)>,
+        n_tok: usize,
+    ) {
         let width = n_heads * head_dim;
         src.check(n_tok, width, "rope source");
         dst.check(n_tok, width, "rope destination");
@@ -914,10 +939,12 @@ impl Kernels {
             n_rot: n_rot as u32,
             pos0: pos0 as u32,
             adjacent: (kind == RopeKind::Norm) as u32,
+            pos_at: positions.map_or(0, |(_, at)| at as u32 + 1),
         };
         rec.dispatch(
             &self.rope,
-            &[src.buffer, table, dst.buffer],
+            // Without positions the last binding is not read.
+            &[src.buffer, table, dst.buffer, positions.map_or(table, |(buffer, _)| buffer)],
             &params,
             [(width as u32).div_ceil(64), n_tok as u32, 1],
         );
@@ -942,6 +969,29 @@ impl Kernels {
         heads: Heads,
         n_past: usize,
         n_tok: usize,
+    ) {
+        self.attention_from(rec, q, k, v, scores, s_stride, out, heads, n_past, n_tok, None);
+    }
+
+    /// [`Kernels::attention`] for the tokens of branches: `branches` is a buffer of
+    /// integers with the branch of every position, then the position after which the
+    /// branches part, then where the buffer holds the parent of every token. A token sees
+    /// the positions before the branches part, and after them those of its own branch and
+    /// of its parent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_from(
+        &self,
+        rec: &Recorder<'_>,
+        q: &Buffer,
+        k: &Buffer,
+        v: &Buffer,
+        scores: &Buffer,
+        s_stride: usize,
+        out: &Buffer,
+        heads: Heads,
+        n_past: usize,
+        n_tok: usize,
+        branches: Option<(&Buffer, usize, usize)>,
     ) {
         let Heads {
             n_head,
@@ -970,10 +1020,14 @@ impl Kernels {
             n_past: n_past as u32,
             s_stride: s_stride as u32,
             scale: 1.0 / (head_dim as f32).sqrt(),
+            base: branches.map_or(0, |(_, base, _)| base as u32),
+            parents_at: branches.map_or(0, |(_, _, at)| at as u32),
         };
+        assert!(branches.is_none_or(|(_, _, at)| at > 0), "parents at the start of the buffer");
         rec.dispatch(
             &self.attn_scores,
-            &[q, k, scores],
+            // Without branches the last binding is not read.
+            &[q, k, scores, branches.map_or(q, |(buffer, ..)| buffer)],
             &params,
             [(n_pos as u32).div_ceil(64), n_head as u32, n_tok as u32],
         );
@@ -1177,6 +1231,27 @@ impl Kernels {
         heads: DeltaHeads,
         n_tok: usize,
     ) {
+        self.delta_from(rec, state, s_off, qk, v, beta_alpha, rates, out, heads, 0, n_tok);
+    }
+
+    /// [`Kernels::delta`] over the `n_tok` tokens from row `first` of `qk`, `v`,
+    /// `beta_alpha` and `out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn delta_from(
+        &self,
+        rec: &Recorder<'_>,
+        state: &Buffer,
+        s_off: usize,
+        qk: &Buffer,
+        v: Rows<'_>,
+        beta_alpha: &Buffer,
+        rates: &Buffer,
+        out: &Buffer,
+        heads: DeltaHeads,
+        first: usize,
+        n_tok: usize,
+    ) {
+        let n_rows = first + n_tok;
         let DeltaHeads { dim, n_k, n_v } = heads;
         if n_tok == 0 || dim == 0 || n_v == 0 {
             return;
@@ -1185,11 +1260,11 @@ impl Kernels {
         assert!(n_k > 0, "delta: no key heads");
         assert!(dim % 4 == 0 && s_off % 4 == 0, "delta: head width and state offset must be multiples of four");
         assert!(elems(state) >= s_off + n_v * dim * dim, "delta: state too small");
-        assert!(elems(qk) >= n_tok * 2 * n_k * dim, "delta: query/key buffer too small");
-        v.check(n_tok, n_v * dim, "delta values");
-        assert!(elems(beta_alpha) >= n_tok * 2 * n_v, "delta: beta/alpha buffer too small");
+        assert!(elems(qk) >= n_rows * 2 * n_k * dim, "delta: query/key buffer too small");
+        v.check(n_rows, n_v * dim, "delta values");
+        assert!(elems(beta_alpha) >= n_rows * 2 * n_v, "delta: beta/alpha buffer too small");
         assert!(elems(rates) >= 2 * n_v, "delta: rates too small");
-        assert!(elems(out) >= n_tok * n_v * dim, "delta: output too small");
+        assert!(elems(out) >= n_rows * n_v * dim, "delta: output too small");
         let others = [qk.handle, v.buffer.handle, beta_alpha.handle, rates.handle, out.handle];
         assert!(!others.contains(&state.handle), "delta: the state must be a buffer of its own");
         assert!(out.handle != qk.handle && out.handle != v.buffer.handle, "delta: output aliases an input");
@@ -1202,6 +1277,7 @@ impl Kernels {
             v_off: v.offset as u32,
             v_stride: v.stride as u32,
             scale: 1.0 / (dim as f32).sqrt(),
+            t_off: first as u32,
         };
         rec.dispatch(
             &self.delta,

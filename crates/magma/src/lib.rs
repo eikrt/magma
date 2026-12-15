@@ -7,6 +7,7 @@ pub mod error;
 pub mod gguf;
 pub mod grammar;
 pub mod model;
+pub mod plan;
 pub mod quant;
 pub mod reasoning;
 pub mod sampler;

@@ -29,6 +29,7 @@ layout(push_constant) uniform Params {
     uint v_off;
     uint v_stride;
     float scale;
+    uint t_off; // the first token's row in QK, V, BETAALPHA and OUTPUT
 } pc;
 
 shared float part[LANES * ROWS];
@@ -47,7 +48,7 @@ void main() {
     const uint row = pc.s_off / 4u + (vh * pc.dim + min(j, pc.dim - 1u)) * d4;
     const uint qk_stride = 2u * pc.n_k * d4;
 
-    for (uint t = 0u; t < pc.n_tok; t++) {
+    for (uint t = pc.t_off; t < pc.t_off + pc.n_tok; t++) {
         const uint qb = t * qk_stride + kh * d4;
         const uint kb = qb + pc.n_k * d4;
         const float beta = 1.0 / (1.0 + exp(-ba[t * 2u * pc.n_v + vh]));

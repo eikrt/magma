@@ -9,6 +9,7 @@ layout(local_size_x = 64) in;
 layout(set = 0, binding = 0) readonly buffer Src { float src[]; };
 layout(set = 0, binding = 1) readonly buffer Table { float cs[]; };
 layout(set = 0, binding = 2) writeonly buffer Dst { float dst[]; };
+layout(set = 0, binding = 3) readonly buffer Positions { uint positions[]; };
 
 layout(push_constant) uniform Params {
     uint src_off;
@@ -20,6 +21,7 @@ layout(push_constant) uniform Params {
     uint n_rot;      // 0: plain copy
     uint pos0;       // position of token 0
     uint adjacent;   // 1: pairs are neighbouring dimensions
+    uint pos_at;     // 0: token t is at pos0 + t; else at POSITIONS[pos_at - 1 + t]
 } pc;
 
 void main() {
@@ -38,7 +40,8 @@ void main() {
         const bool adjacent = pc.adjacent != 0u;
         const bool first = adjacent ? (e & 1u) == 0u : e < hr;
         const uint j = adjacent ? e >> 1 : (first ? e : e - hr);
-        const uint t = ((pc.pos0 + tok) * hr + j) * 2u;
+        const uint pos = pc.pos_at == 0u ? pc.pos0 + tok : positions[pc.pos_at - 1u + tok];
+        const uint t = (pos * hr + j) * 2u;
         const float c = cs[t];
         const float s = cs[t + 1u];
         const float x0 = src[base + (adjacent ? 2u * j : j)];

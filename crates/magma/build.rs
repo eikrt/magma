@@ -15,7 +15,7 @@ use std::process::Command;
 const MATMUL_DECODE: (u32, u32, u32) = (2, 1, 4);
 /// (rows, tokens, sets of rows) handled by one matmul workgroup when evaluating a batch of
 /// tokens.
-const MATMUL_BATCH: (u32, u32, u32) = (8, 2, 2);
+const MATMUL_BATCH: (u32, u32, u32) = (4, 4, 2);
 
 fn main() {
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));

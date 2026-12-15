@@ -4,12 +4,50 @@
 # the path in $MAGMA_CONFIG, else from `config.toml` in the working directory. Every
 # setting is optional; without a file the defaults shown here apply.
 
+[generation]
+# The most tokens of one reply, for server requests that set neither `max_tokens` nor
+# `max_completion_tokens` and for `magma run` without `-n`. Reasoning counts towards it.
+# Unset, a server reply may fill the rest of the context and `magma run` writes up to 128
+# tokens.
+max_tokens = 4096
+# How much the model reasons before it answers, for chat requests to the server that set
+# neither `reasoning_effort` nor `enable_thinking`: "none" (or "off") for not at all,
+# otherwise a level the model's chat template knows, such as "low", "medium" or "high".
+# A request that only sets `enable_thinking` to true reasons at this level. Unset, the
+# chat template decides. It has no effect on models whose template has no such switch.
+# reasoning_effort = "medium"
+
 [speculative]
 # Speculative decoding: guess the next tokens from earlier text and check them in one
 # step. It changes the speed only, never the output: faster when the output repeats text
 # from the context (code edits, quoting), about the same otherwise.
 # Overridden by `--draft N` on the command line and by a `draft` field in a server
 # request (0 turns it off there).
-enabled = false
+enabled = false 
 # The most tokens guessed ahead at once. The Vulkan backend uses at most 7.
 max_draft = 7
+
+[parallel]
+# Planned parallel decoding: the model first writes a short outline of its answer, one line
+# per part, and then writes the parts side by side, one token of each per step. A step
+# costs little more than a step of ordinary decoding, so long answers take far fewer steps.
+# Unlike speculative decoding it changes the output: the parts are written without seeing
+# each other's text, only the outline, and the answer reads like a document in sections. It
+# is meant for prompts that call for a long answer: a model may well outline, and so pad, an
+# answer that would have been a sentence. It applies to models without recurrent layers and
+# to requests without a grammar or tools; everything else, and answers that the model
+# outlines in a single line, are generated as usual.
+# Overridden by `--parallel N` on the command line (the most parts; 0 turns it off) and by
+# a `parallel` field (true or false) in a server request.
+enabled = false
+# The most parts written side by side. Backends use at most 16.
+max_chunks = 8
+# The most tokens of one part. A part that reaches it is cut, and with `repair` brought to
+# the end of its sentence.
+chunk_tokens = 192
+# The most tokens of the outline, which is not part of the output.
+plan_tokens = 160
+# Check the places where two parts meet by evaluating the finished answer once in order:
+# an opening that is very unlikely after the text before it is written again. Without it
+# the parts are joined as they are.
+repair = true

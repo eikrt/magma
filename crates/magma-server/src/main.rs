@@ -82,6 +82,19 @@ fn main() -> Result<()> {
     if state.draft > 0 {
         eprintln!("speculative decoding is on (up to {} tokens ahead)", state.draft);
     }
+    state.parallel = config.parallel.enabled;
+    state.parallel_params = config.parallel.params();
+    if state.parallel {
+        eprintln!("planned parallel decoding is on (up to {} parts side by side)", state.parallel_params.max_chunks);
+    }
+    state.max_tokens = config.generation.max_tokens;
+    state.reasoning_effort = config.generation.reasoning_effort.clone();
+    if let Some(limit) = state.max_tokens {
+        eprintln!("replies are limited to {limit} tokens unless a request says otherwise");
+    }
+    if let Some(effort) = &state.reasoning_effort {
+        eprintln!("reasoning effort is `{effort}` unless a request says otherwise");
+    }
     let state = Arc::new(state);
 
     let addr = SocketAddr::new(args.host, args.port);

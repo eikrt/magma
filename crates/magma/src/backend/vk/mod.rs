@@ -9,7 +9,7 @@ use std::sync::Arc;
 use rayon::prelude::*;
 
 use crate::backend::cpu::ops;
-use crate::backend::{Backend, check_eval_args};
+use crate::backend::{Backend, BranchToken, check_branch_args, check_eval_args, new_branches};
 use crate::error::{Error, Result};
 use crate::model::{Ffn, Linear, Mixer, Model, Pre};
 use crate::tokenizer::TokenId;
@@ -23,6 +23,12 @@ const MAX_BATCH: usize = 32;
 
 /// Guessed tokens that can be checked along with a certain one in one submission.
 const MAX_DRAFT: usize = 7;
+
+/// Branch tokens whose logits one call returns.
+const MAX_BRANCHES: usize = 16;
+
+/// Tokens whose logits can be read after one submission.
+const MAX_LOGIT_ROWS: usize = if MAX_BRANCHES > MAX_DRAFT + 1 { MAX_BRANCHES } else { MAX_DRAFT + 1 };
 
 /// Saved recurrent states kept for going back to an earlier position.
 const MAX_CHECKPOINTS: usize = 3;
@@ -115,7 +121,10 @@ struct Scratch {
     act: Buffer,
     /// Attention scores `[n_head, n_ctx]` per token.
     scores: Buffer,
-    /// Host-visible logits `[n_vocab]` for up to `MAX_DRAFT + 1` tokens.
+    /// Host-visible integers for the tokens of branches: the branch of each of the `n_ctx`
+    /// positions, then the parent and the position of each token of a batch.
+    branches: Buffer,
+    /// Host-visible logits `[n_vocab]` for up to `MAX_LOGIT_ROWS` tokens.
     logits: Buffer,
 }
 
@@ -162,6 +171,9 @@ pub struct VkBackend {
     rope_table: Buffer,
     scratch: Scratch,
     recurrent: Recurrent,
+    /// The recurrent state of every branch, laid out like the shared one, of which it
+    /// started as a copy (or of its parent's). Empty for models without recurrent layers.
+    branch_states: Vec<(u32, Buffer)>,
     gpu: Arc<Gpu>,
     model: Arc<Model>,
     n_ctx: usize,
@@ -373,7 +385,8 @@ impl VkBackend {
             up: device(b * 2 * c.n_ff)?,
             act: device(b * c.n_ff)?,
             scores: device(b * c.n_head * n_ctx)?,
-            logits: Buffer::new(&gpu, ((MAX_DRAFT + 1) * c.n_vocab) as u64 * 4, Placement::Host)?,
+            branches: Buffer::new(&gpu, (n_ctx + 2 * b) as u64 * 4, Placement::Host)?,
+            logits: Buffer::new(&gpu, (MAX_LOGIT_ROWS * c.n_vocab) as u64 * 4, Placement::Host)?,
         };
         let recurrent = Recurrent {
             state: device(recurrent_len)?,
@@ -392,6 +405,7 @@ impl VkBackend {
             rope_table,
             scratch,
             recurrent,
+            branch_states: Vec::new(),
             gpu,
             model,
             n_ctx,
@@ -441,8 +455,23 @@ impl VkBackend {
 
 impl VkBackend {
     /// Evaluate `tokens` and leave the logits after each of the last `n_out` of them in
-    /// `scratch.logits`.
-    fn run(&mut self, tokens: &[TokenId], n_out: usize) -> Result<()> {
+    /// `scratch.logits`. With `branches`, the tokens are those of branches that share the
+    /// positions before the one given (see [`Backend::eval_branches`]).
+    fn run(&mut self, tokens: &[TokenId], n_out: usize, branches: Option<(usize, &[BranchToken])>) -> Result<()> {
+        // Branches that start here get a copy of the state they continue.
+        let mut forks = Vec::new();
+        if let (Some((_, tokens)), true) = (branches, self.model.config.is_recurrent()) {
+            let states = &self.branch_states;
+            let at = |branch: u32| states.iter().position(|&(b, _)| b == branch);
+            for (branch, parent) in new_branches(tokens, |b| at(b).is_some())? {
+                forks.push((branch, at(parent)));
+            }
+            for &(branch, _) in &forks {
+                let state = Buffer::new(&self.gpu, self.recurrent.len.max(1) as u64 * 4, Placement::Device)?;
+                self.branch_states.push((branch, state));
+            }
+        }
+        let n_known = self.branch_states.len() - forks.len();
         let model = &*self.model;
         let c = &model.config;
         check_eval_args(tokens, self.n_past, self.n_ctx, c.n_vocab)?;
@@ -451,6 +480,15 @@ impl VkBackend {
             return Err(Error::InvalidInput(format!(
                 "{n} tokens exceed the batch limit of {MAX_BATCH}"
             )));
+        }
+        // Where the parents and the positions of the tokens are in the buffer of branches.
+        let (parents_at, positions_at) = (self.n_ctx, self.n_ctx + MAX_BATCH);
+        if let Some((_, tokens)) = branches {
+            let ints = |f: fn(&BranchToken) -> u32| tokens.iter().map(f).collect::<Vec<u32>>();
+            let meta = &mut self.scratch.branches;
+            meta.write(self.n_past * 4, bytemuck::cast_slice(&ints(|t| t.branch)));
+            meta.write(parents_at * 4, bytemuck::cast_slice(&ints(|t| t.parent)));
+            meta.write(positions_at * 4, bytemuck::cast_slice(&ints(|t| t.position as u32)));
         }
         let (n_embd, q_dim, kv_dim, head_dim) = (c.n_embd, c.q_dim(), c.kv_dim(), c.head_dim);
         let n_past = self.n_past;
@@ -469,10 +507,30 @@ impl VkBackend {
         let (layers, rope_table, output_norm, output) =
             (&self.layers, &self.rope_table, &self.output_norm, &self.output);
         let recurrent = &self.recurrent;
+        let branch_states = &self.branch_states;
+        // The tokens that continue one recurrent state, in order: all of them, or with
+        // branches each on its own.
+        let runs: Vec<(&Buffer, usize, usize)> = match branches {
+            Some((_, tokens)) if c.is_recurrent() => tokens
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    let state = branch_states.iter().find(|(b, _)| *b == t.branch).expect("made above");
+                    (&state.1, i, 1)
+                })
+                .collect(),
+            _ => vec![(&recurrent.state, 0, n)],
+        };
         let n_ctx = self.n_ctx;
         let kind = c.rope.kind;
+        let positions = branches.map(|_| (&s.branches, positions_at));
+        let masked = branches.map(|(base, _)| (&s.branches, base, parents_at));
         self.runner.run(|rec| {
             recurrent.restore(rec);
+            for (i, &(_, parent)) in forks.iter().enumerate() {
+                let from = parent.map_or(&recurrent.state, |p| &branch_states[p].1);
+                rec.copy(from, 0, &branch_states[n_known + i].1, 0, recurrent.len as u64 * 4);
+            }
             rec.copy(&s.embd, 0, &s.x, 0, (n * n_embd) as u64 * 4);
             let x = Rows::new(&s.x, 0, n_embd);
             let h = Rows::new(&s.h, 0, n_embd);
@@ -528,7 +586,7 @@ impl VkBackend {
                             k.norm_groups(rec, q, q_head, Some(w), normed, head_dim, c.n_head, n, c.norm_eps);
                             q = normed;
                         }
-                        k.rope(rec, q, rope_table, Rows::new(&s.q, 0, q_dim), c.n_head, head_dim, rot, kind, n_past, n);
+                        k.rope_at(rec, q, rope_table, Rows::new(&s.q, 0, q_dim), c.n_head, head_dim, rot, kind, n_past, positions, n);
 
                         let mut key = Rows::new(&s.qkv, q_width, width);
                         if let Some(w) = k_norm {
@@ -537,13 +595,13 @@ impl VkBackend {
                             key = normed;
                         }
                         let cached = Rows::new(keys, n_past * kv_dim, kv_dim);
-                        k.rope(rec, key, rope_table, cached, c.n_head_kv, head_dim, rot, kind, n_past, n);
+                        k.rope_at(rec, key, rope_table, cached, c.n_head_kv, head_dim, rot, kind, n_past, positions, n);
 
                         let value = Rows::new(&s.qkv, q_width + kv_dim, width);
                         let cached = Rows::new(values, n_past * kv_dim, kv_dim);
                         k.rope(rec, value, rope_table, cached, c.n_head_kv, head_dim, 0, kind, n_past, n);
 
-                        k.attention(rec, &s.q, keys, values, &s.scores, n_ctx, &s.attn, heads, n_past, n);
+                        k.attention_from(rec, &s.q, keys, values, &s.scores, n_ctx, &s.attn, heads, n_past, n, masked);
                         let attn = Rows::new(&s.attn, 0, q_dim);
                         if *gated {
                             let gates = Rows::new(&s.qkv, head_dim, width);
@@ -569,14 +627,19 @@ impl VkBackend {
                         // Queries, keys and values first pass a short causal convolution.
                         let history = state + d.state_len();
                         let mixed = Rows::new(&s.conv, 0, conv_dim);
-                        let input = Rows::new(&s.qkv, 0, width);
-                        k.causal_conv(rec, &recurrent.state, history, input, conv, mixed, conv_dim, d.conv_kernel, n, true);
+                        for &(state, first, count) in &runs {
+                            let input = Rows::new(&s.qkv, first * width, width);
+                            let mixed = Rows::new(&s.conv, first * conv_dim, conv_dim);
+                            k.causal_conv(rec, state, history, input, conv, mixed, conv_dim, d.conv_kernel, count, true);
+                        }
                         let qk = Rows::new(&s.qk, 0, 2 * key_dim);
                         k.norm_groups(rec, mixed, dim, None, qk, dim, 2 * n_k, n, c.norm_eps);
 
                         let value = Rows::new(&s.conv, 2 * key_dim, conv_dim);
                         let geometry = DeltaHeads { dim, n_k, n_v };
-                        k.delta(rec, &recurrent.state, *state, &s.qk, value, &s.beta_alpha, rates, &s.read, geometry, n);
+                        for &(memory, first, count) in &runs {
+                            k.delta_from(rec, memory, *state, &s.qk, value, &s.beta_alpha, rates, &s.read, geometry, first, count);
+                        }
 
                         // Normalise each head's output and gate it with `z`.
                         let out = Rows::new(&s.attn, 0, value_dim);
@@ -594,6 +657,9 @@ impl VkBackend {
             }
 
             // Logits for the last tokens only.
+            if n_out == 0 {
+                return;
+            }
             k.rms_norm(rec, Rows::new(&s.x, (n - n_out) * n_embd, n_embd), output_norm, h, n_embd, n_out, c.norm_eps);
             linear(output, h, &s.logits, c.n_vocab, n_out, false);
         })?;
@@ -614,7 +680,7 @@ impl VkBackend {
 
 impl Backend for VkBackend {
     fn eval(&mut self, tokens: &[TokenId]) -> Result<Vec<f32>> {
-        self.run(tokens, 1)?;
+        self.run(tokens, 1, None)?;
         Ok(self.read_logits(0))
     }
 
@@ -626,12 +692,21 @@ impl Backend for VkBackend {
                 MAX_DRAFT + 1
             )));
         }
-        self.run(tokens, tokens.len())?;
+        self.run(tokens, tokens.len(), None)?;
         Ok((0..tokens.len()).map(|row| self.read_logits(row)).collect())
     }
 
-    fn max_draft(&self) -> usize {
-        MAX_DRAFT
+    fn max_branches(&self) -> usize {
+        // Branches share the cached keys and values, and have recurrent states of their own.
+        MAX_BRANCHES
+    }
+
+    fn eval_branches(&mut self, base: usize, tokens: &[BranchToken], n_out: usize) -> Result<Vec<Vec<f32>>> {
+        let n_vocab = self.model.config.n_vocab;
+        check_branch_args(base, tokens, n_out, self.n_past, self.n_ctx, n_vocab, self.max_branches())?;
+        let ids: Vec<TokenId> = tokens.iter().map(|t| t.token).collect();
+        self.run(&ids, n_out, Some((base, tokens)))?;
+        Ok((0..n_out).map(|row| self.read_logits(row)).collect())
     }
 
     fn n_past(&self) -> usize {
@@ -642,10 +717,15 @@ impl Backend for VkBackend {
         self.n_ctx
     }
 
+    fn forget_branches(&mut self, branches: &[u32]) {
+        self.branch_states.retain(|(branch, _)| !branches.contains(branch));
+    }
+
     fn truncate(&mut self, n: usize) {
         if n >= self.n_past {
             return;
         }
+        self.branch_states.clear();
         if !self.model.config.is_recurrent() {
             self.n_past = n;
             return;

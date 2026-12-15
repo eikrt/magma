@@ -322,6 +322,52 @@ fn add_bias_matches_cpu() {
 }
 
 #[test]
+fn attention_of_branches_matches_cpu() {
+    let Some(mut ctx) = Ctx::new() else { return };
+    let mut rng = Rng(22);
+    let (n_head, n_head_kv, head_dim) = (4, 2, 32);
+    // Ten shared positions, thirty of three branches in turn, and four new tokens: one of
+    // each branch, and one of a new branch that also sees the second.
+    let (base, n_past, n_tok) = (10, 40, 4);
+    let n_pos = n_past + n_tok;
+    let mut owners: Vec<u32> = (0..n_past).map(|p| if p < base { 0 } else { (p % 3) as u32 + 1 }).collect();
+    owners.extend([1, 2, 3, 4]);
+    let parents = [0, 0, 0, 2];
+    let kv_dim = n_head_kv * head_dim;
+    let q = rng.vec(n_tok * n_head * head_dim);
+    let (k, v) = (rng.vec(n_pos * kv_dim), rng.vec(n_pos * kv_dim));
+    let s_stride = n_pos;
+
+    let (qb, kb, vb) = (ctx.upload(&q), ctx.upload(&k), ctx.upload(&v));
+    // Integers, passed through as the bits of floats.
+    let branches = ctx.upload(bytemuck::cast_slice(&[&owners[..], &parents[..]].concat()));
+    let scores = ctx.upload(&vec![f32::NAN; n_tok * n_head * s_stride]);
+    let out = ctx.device(n_tok * n_head * head_dim);
+    let heads = Heads {
+        n_head,
+        n_head_kv,
+        head_dim,
+    };
+    ctx.runner
+        .run(|rec| {
+            let masked = Some((&branches, base, n_pos));
+            ctx.kernels.attention_from(rec, &qb, &kb, &vb, &scores, s_stride, &out, heads, n_past, n_tok, masked)
+        })
+        .unwrap();
+    let got = ctx.download(&out, q.len());
+    let visible: Vec<Vec<u32>> = (0..n_tok)
+        .map(|t| {
+            let own = |p: &usize| *p < base || owners[*p] == owners[n_past + t] || owners[*p] == parents[t];
+            (0..=n_past + t).filter(own).map(|p| p as u32).collect()
+        })
+        .collect();
+    assert_eq!(visible[3].len(), base + 10 + 1 + 1, "the child sees its parent's positions and its own");
+    let want = ops::attention_over(&q, &k, &v, n_past, n_head, n_head_kv, head_dim, Some(&visible));
+    assert_close(&got, &want, 2e-5, "attention of branches");
+    ctx.finish();
+}
+
+#[test]
 fn attention_matches_cpu() {
     let Some(mut ctx) = Ctx::new() else { return };
     let mut rng = Rng(21);

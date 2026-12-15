@@ -104,6 +104,12 @@ pub struct CommonOptions {
     /// the speed only, never the output.
     #[serde(default)]
     pub draft: Option<u64>,
+    /// Extension: planned parallel decoding, which outlines the answer and then writes its
+    /// parts side by side (the default and the settings come from the server's
+    /// configuration file). Faster for long answers, but changes the output. Not used with
+    /// tools, a response format or reasoning.
+    #[serde(default)]
+    pub parallel: Option<bool>,
     pub stop: Option<Stop>,
     #[serde(default)]
     pub stream: bool,
@@ -254,6 +260,7 @@ impl CommonOptions {
             visible_special: Vec::new(),
             constraint: None,
             draft: self.draft.map_or(0, |d| usize::try_from(d).unwrap_or(usize::MAX)),
+            parallel: None,
         })
     }
 
@@ -350,7 +357,10 @@ impl CommonOptions {
 impl ChatRequest {
     /// Variables for the chat template besides the conversation: the reasoning switches,
     /// under the names templates commonly read.
-    pub fn template_variables(&self) -> Result<serde_json::Map<String, Value>, ApiError> {
+    ///
+    /// * `default_effort`: the level for requests that say nothing about reasoning, and
+    ///   for those that only turn it on.
+    pub fn template_variables(&self, default_effort: Option<&str>) -> Result<serde_json::Map<String, Value>, ApiError> {
         let mut variables = self.chat_template_kwargs.clone().unwrap_or_default();
         let effort = self.reasoning_effort.as_deref().map(str::trim);
         let off = matches!(effort, Some("none" | "off"));
@@ -374,6 +384,21 @@ impl ChatRequest {
                 variables.insert("enable_thinking".into(), enabled.into());
             }
             (None, None) => {}
+        }
+        // The server's default gives way to everything the request says, also where it
+        // sets the template's variables itself.
+        let stated = effort.is_some()
+            || self.enable_thinking == Some(false)
+            || ["enable_thinking", "reasoning_effort"].iter().any(|k| self.chat_template_kwargs.as_ref().is_some_and(|v| v.contains_key(*k)));
+        match default_effort.map(str::trim) {
+            Some(level) if !stated && matches!(level, "none" | "off") => {
+                variables.entry("enable_thinking").or_insert(false.into());
+            }
+            Some(level) if !stated && !level.is_empty() => {
+                variables.insert("enable_thinking".into(), true.into());
+                variables.insert("reasoning_effort".into(), level.into());
+            }
+            _ => {}
         }
         Ok(variables)
     }
@@ -677,7 +702,7 @@ mod tests {
     #[test]
     fn reasoning_switches_become_template_variables() {
         let vars = |extra: &str| {
-            chat(&format!(r#"{{"messages":[{{"role":"user","content":"x"}}]{extra}}}"#)).template_variables()
+            chat(&format!(r#"{{"messages":[{{"role":"user","content":"x"}}]{extra}}}"#)).template_variables(None)
         };
         assert!(vars("").unwrap().is_empty());
         let high = vars(r#","reasoning_effort":"high","chat_template_kwargs":{"preserve_thinking":false}"#).unwrap();
@@ -687,6 +712,21 @@ mod tests {
         }
         assert!(vars(r#","reasoning_effort":"none","enable_thinking":true"#).is_err());
         assert!(vars(r#","reasoning_effort":"""#).is_err());
+
+        // The server's default applies where the request leaves reasoning open.
+        let with = |extra: &str, default: &str| {
+            let r = chat(&format!(r#"{{"messages":[{{"role":"user","content":"x"}}]{extra}}}"#));
+            Value::Object(r.template_variables(Some(default)).unwrap())
+        };
+        let low = serde_json::json!({"enable_thinking": true, "reasoning_effort": "low"});
+        assert_eq!(with("", "low"), low);
+        assert_eq!(with(r#","enable_thinking":true"#, "low"), low);
+        assert_eq!(with("", "none"), serde_json::json!({"enable_thinking": false}));
+        assert_eq!(with(r#","enable_thinking":true"#, "off"), serde_json::json!({"enable_thinking": true}));
+        assert_eq!(with(r#","enable_thinking":false"#, "low"), serde_json::json!({"enable_thinking": false}));
+        assert_eq!(with(r#","reasoning_effort":"high""#, "low"), serde_json::json!({"enable_thinking": true, "reasoning_effort": "high"}));
+        assert_eq!(with(r#","reasoning_effort":"none""#, "low"), serde_json::json!({"enable_thinking": false}));
+        assert_eq!(with(r#","chat_template_kwargs":{"enable_thinking":false}"#, "low"), serde_json::json!({"enable_thinking": false}));
 
         let r = chat(r#"{"messages":[{"role":"assistant","content":"4","reasoning_content":"2+2"}]}"#);
         assert_eq!(r.messages().unwrap()[0].reasoning.as_deref(), Some("2+2"));

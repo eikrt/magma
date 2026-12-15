@@ -9,6 +9,7 @@ use crate::draft::{self, Pace};
 use crate::error::{Error, Result};
 use crate::sampler::{Sampler, SamplerParams};
 use crate::grammar::Constraint;
+use crate::plan::ParallelParams;
 use crate::tokenizer::{StreamDecoder, TokenId, Tokenizer};
 
 #[derive(Debug, Clone)]
@@ -29,6 +30,11 @@ pub struct GenerateParams {
     /// the same either way; only the speed differs. Has no effect on backends that gain
     /// nothing from it.
     pub draft: usize,
+    /// Planned parallel decoding (see [`crate::plan`]): write an outline first, then its
+    /// parts side by side. Unlike `draft` it changes the output. Where it does not apply
+    /// (the backend cannot do it, there is a constraint, the answer is short), generation
+    /// proceeds as without it. `draft` has no effect on a planned answer.
+    pub parallel: Option<ParallelParams>,
 }
 
 impl Default for GenerateParams {
@@ -40,6 +46,7 @@ impl Default for GenerateParams {
             visible_special: Vec::new(),
             constraint: None,
             draft: 0,
+            parallel: None,
         }
     }
 }
@@ -71,12 +78,18 @@ pub struct GenerateOutput {
     /// Tokens that were guessed ahead and evaluated, and how many of them were kept.
     pub drafted: usize,
     pub draft_kept: usize,
+    /// Planned parallel decoding: the outline whose parts were written side by side (empty
+    /// if the answer was not planned), its tokens, which are not part of the output, and
+    /// the places between parts that were written again.
+    pub outline: Vec<String>,
+    pub plan_tokens: usize,
+    pub seams_repaired: usize,
 }
 
 pub struct Session {
-    backend: Box<dyn Backend>,
+    pub(crate) backend: Box<dyn Backend>,
     /// Tokens currently held in the backend's cache, in order.
-    tokens: Vec<TokenId>,
+    pub(crate) tokens: Vec<TokenId>,
 }
 
 impl Session {
@@ -156,14 +169,14 @@ impl Session {
     }
 
     /// Cut the cache back to at most `n` tokens; returns how many remain.
-    fn truncate(&mut self, n: usize) -> usize {
+    pub(crate) fn truncate(&mut self, n: usize) -> usize {
         self.backend.truncate(n);
         let kept = self.backend.n_past().min(n);
         self.tokens.truncate(kept);
         kept
     }
 
-    fn eval(&mut self, tokens: &[TokenId]) -> Result<Vec<f32>> {
+    pub(crate) fn eval(&mut self, tokens: &[TokenId]) -> Result<Vec<f32>> {
         match self.backend.eval(tokens) {
             Ok(logits) => {
                 self.tokens.extend_from_slice(tokens);
@@ -178,7 +191,7 @@ impl Session {
     }
 
     /// As [`Session::eval`], with the logits after every token.
-    fn eval_each(&mut self, tokens: &[TokenId]) -> Result<Vec<Vec<f32>>> {
+    pub(crate) fn eval_each(&mut self, tokens: &[TokenId]) -> Result<Vec<Vec<f32>>> {
         match self.backend.eval_each(tokens) {
             Ok(rows) => {
                 self.tokens.extend_from_slice(tokens);
@@ -203,6 +216,11 @@ impl Session {
         params: &GenerateParams,
         mut on_text: impl FnMut(&str) -> bool,
     ) -> Result<GenerateOutput> {
+        if let Some(parallel) = &params.parallel {
+            if let Some(out) = self.generate_planned(tokenizer, prompt, params, parallel, &mut on_text)? {
+                return Ok(out);
+            }
+        }
         let start = Instant::now();
         let primed = self.prime_with(prompt, || on_text(""))?;
         let prompt_time = start.elapsed();
@@ -217,6 +235,9 @@ impl Session {
                 generate_time: Duration::ZERO,
                 drafted: 0,
                 draft_kept: 0,
+                outline: Vec::new(),
+                plan_tokens: 0,
+                seams_repaired: 0,
             });
         };
         let gen_start = Instant::now();
@@ -385,18 +406,21 @@ impl Session {
             generate_time: gen_start.elapsed(),
             drafted,
             draft_kept,
+            outline: Vec::new(),
+            plan_tokens: 0,
+            seams_repaired: 0,
         })
     }
 }
 
 /// Withholds text that might be the beginning of a stop string until it is known not to be.
-struct StopMatcher {
+pub(crate) struct StopMatcher {
     stops: Vec<String>,
     held: String,
 }
 
 impl StopMatcher {
-    fn new(stops: &[String]) -> Self {
+    pub(crate) fn new(stops: &[String]) -> Self {
         Self {
             stops: stops.iter().filter(|s| !s.is_empty()).cloned().collect(),
             held: String::new(),
@@ -404,7 +428,7 @@ impl StopMatcher {
     }
 
     /// Returns the text that can be emitted now and whether a stop string was hit.
-    fn push(&mut self, piece: &str) -> (String, bool) {
+    pub(crate) fn push(&mut self, piece: &str) -> (String, bool) {
         if self.stops.is_empty() {
             return (piece.to_string(), false);
         }
@@ -428,7 +452,7 @@ impl StopMatcher {
         (out, false)
     }
 
-    fn finish(&mut self) -> String {
+    pub(crate) fn finish(&mut self) -> String {
         std::mem::take(&mut self.held)
     }
 }

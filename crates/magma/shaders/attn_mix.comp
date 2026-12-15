@@ -38,6 +38,9 @@ void main() {
     }
     for (uint p = i; p < n_vis; p += 64u) {
         const float wgt = s[sb + p];
+        if (wgt == 0.0) {
+            continue; // nothing to read: a position of another branch, mostly
+        }
         for (uint j = 0u; j < CHUNK; j++) {
             acc[j] += wgt * v[p * kv4 + vb + j];
         }

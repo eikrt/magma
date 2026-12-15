@@ -99,9 +99,10 @@ struct RunArgs {
     model: PathBuf,
     #[arg(short, long)]
     prompt: String,
-    /// Maximum number of tokens to generate.
-    #[arg(short = 'n', long, default_value_t = 128)]
-    max_tokens: usize,
+    /// Maximum number of tokens to generate [default: what the configuration file says,
+    /// else 128].
+    #[arg(short = 'n', long)]
+    max_tokens: Option<usize>,
     /// Context size in tokens.
     #[arg(short, long, default_value_t = 4096)]
     ctx: usize,
@@ -125,6 +126,12 @@ struct RunArgs {
     /// Defaults to what the configuration file says.
     #[arg(long)]
     draft: Option<usize>,
+    /// Planned parallel decoding: outline the answer first, then write up to this many
+    /// parts of it side by side (at most 16 are used; 0 turns it off). Changes the output;
+    /// meant for prompts that end where an answer begins. Defaults to what the
+    /// configuration file says.
+    #[arg(long)]
+    parallel: Option<usize>,
     /// Configuration file [default: $MAGMA_CONFIG, else ./config.toml if it exists].
     #[arg(long)]
     config: Option<PathBuf>,
@@ -280,7 +287,7 @@ fn run(args: RunArgs) -> Result<()> {
 
     let prompt = model.tokenizer.encode(&args.prompt, true, !args.no_special);
     let params = GenerateParams {
-        max_tokens: args.max_tokens,
+        max_tokens: args.max_tokens.or(config.generation.max_tokens).unwrap_or(128),
         sampler: SamplerParams {
             temperature: args.temp,
             top_k: args.top_k,
@@ -292,6 +299,14 @@ fn run(args: RunArgs) -> Result<()> {
         },
         stop: args.stop,
         draft: args.draft.unwrap_or(config.draft()),
+        parallel: match args.parallel {
+            None => config.parallel(),
+            Some(0) => None,
+            Some(max_chunks) => Some(magma::plan::ParallelParams {
+                max_chunks,
+                ..config.parallel.params()
+            }),
+        },
         ..GenerateParams::default()
     };
 
@@ -317,6 +332,17 @@ fn run(args: RunArgs) -> Result<()> {
         rate(out.tokens.len(), out.generate_time),
         out.stop_reason,
     );
+    if !out.outline.is_empty() {
+        eprintln!(
+            "planned: {} parts side by side after an outline of {} tokens, {} seam(s) mended",
+            out.outline.len(),
+            out.plan_tokens,
+            out.seams_repaired
+        );
+        for (i, line) in out.outline.iter().enumerate() {
+            eprintln!("  {}. {line}", i + 1);
+        }
+    }
     if out.drafted > 0 {
         eprintln!(
             "guessed ahead: {} of {} tokens kept ({:.0}% of the output)",
@@ -445,6 +471,53 @@ fn verify(path: &PathBuf, prompt: &str, steps: usize, tolerance: f32) -> Result<
     let g = eval_batched(&mut gpu, &tokens[keep..])?;
     let c = eval_batched(&mut cpu, &tokens[keep..])?;
     check(&format!("rewind to {keep}, batch of {}", tokens.len() - keep), &c, &g);
+
+    // 4. Branches: sequences continued from a shared beginning in one cache must each give
+    //    the logits they give alone. Branch `b` continues with the tokens that follow,
+    //    starting `b` places later, and stops `b` steps before the first one does; a child
+    //    of the first branch then continues that one.
+    let rest = &tokens[split..];
+    let fan = 3.min(cpu.max_branches()).min(gpu.max_branches());
+    cpu.truncate(split);
+    gpu.truncate(split);
+    if fan >= 2 && rest.len() > 2 * fan && cpu.n_past() == split && gpu.n_past() == split {
+        use magma::backend::BranchToken;
+        let n_steps = fan + 1;
+        let at = |branch: usize, parent: usize, token: u32, step: usize| BranchToken {
+            token,
+            branch: branch as u32 + 1,
+            parent: parent as u32,
+            position: split + step,
+        };
+        let mut side_by_side = Vec::new();
+        for s in 0..n_steps {
+            let step: Vec<BranchToken> = (0..fan).filter(|b| s + b < n_steps).map(|b| at(b, 0, rest[b + s], s)).collect();
+            let n_out = step.len();
+            side_by_side.push((cpu.eval_branches(split, &step, n_out)?, gpu.eval_branches(split, &step, n_out)?));
+        }
+        // After all of the first branch, a token it was not given.
+        let child = [at(fan, 1, rest[0], n_steps)];
+        let (child_cpu, child_gpu) = (cpu.eval_branches(split, &child, 1)?, gpu.eval_branches(split, &child, 1)?);
+        for b in 0..fan {
+            cpu.truncate(split);
+            anyhow::ensure!(cpu.n_past() == split, "the CPU cannot return to position {split}");
+            for s in (0..n_steps).filter(|s| s + b < n_steps) {
+                let alone = cpu.eval(&[rest[b + s]])?;
+                let (c, g) = &side_by_side[s];
+                check(&format!("branch {b} step {s} (cpu)"), &alone, &c[b]);
+                check(&format!("branch {b} step {s}"), &alone, &g[b]);
+            }
+            if b == 0 {
+                let alone = cpu.eval(&[rest[0]])?;
+                check("child of branch 0 (cpu)", &alone, &child_cpu[0]);
+                check("child of branch 0", &alone, &child_gpu[0]);
+            }
+        }
+        gpu.truncate(split);
+        cpu.truncate(split);
+    } else {
+        println!("  branches: not checked (not supported for this model, or the prompt is too short)");
+    }
 
     let issues = gpu.gpu().validation_issues();
     println!("worst difference: {worst:.5} (tolerance {tolerance}), validation messages: {issues}");

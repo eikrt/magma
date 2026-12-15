@@ -7,6 +7,7 @@ layout(local_size_x = 64) in;
 layout(set = 0, binding = 0) readonly buffer Query { vec4 q[]; };
 layout(set = 0, binding = 1) readonly buffer Keys { vec4 k[]; };
 layout(set = 0, binding = 2) writeonly buffer Scores { float s[]; };
+layout(set = 0, binding = 3) readonly buffer Branches { uint branch[]; };
 
 layout(push_constant) uniform Params {
     uint n_head;
@@ -15,6 +16,11 @@ layout(push_constant) uniform Params {
     uint n_past;
     uint s_stride; // positions reserved per (token, head) in S
     float scale;
+    // Branches (parents_at > 0): BRANCH holds the branch of every cached position, and from
+    // `parents_at` on the parent of every token. A token sees the positions below `base`,
+    // and after them those of its own branch and of its parent (if that is not zero).
+    uint base;
+    uint parents_at;
 } pc;
 
 void main() {
@@ -24,6 +30,15 @@ void main() {
     if (p > pc.n_past + tok) {
         return;
     }
+    const uint out_at = (tok * pc.n_head + head) * pc.s_stride + p;
+    if (pc.parents_at > 0u && p >= pc.base) {
+        const uint owner = branch[p];
+        if (owner != branch[pc.n_past + tok] && owner != branch[pc.parents_at + tok]) {
+            // Another branch's position: no weight after the softmax.
+            s[out_at] = -1.0e30;
+            return;
+        }
+    }
     const uint n4 = pc.head_dim / 4u;
     const uint qb = (tok * pc.n_head + head) * n4;
     const uint kb = (p * pc.n_head_kv + head / (pc.n_head / pc.n_head_kv)) * n4;
@@ -31,5 +46,5 @@ void main() {
     for (uint e = 0u; e < n4; e++) {
         acc += q[qb + e] * k[kb + e];
     }
-    s[(tok * pc.n_head + head) * pc.s_stride + p] = dot(acc, vec4(1.0)) * pc.scale;
+    s[out_at] = dot(acc, vec4(1.0)) * pc.scale;
 }

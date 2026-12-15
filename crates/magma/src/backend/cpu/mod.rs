@@ -2,11 +2,12 @@
 
 pub mod ops;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use rayon::prelude::*;
 
-use crate::backend::{Backend, check_eval_args};
+use crate::backend::{Backend, BranchToken, check_branch_args, check_eval_args, new_branches};
 use crate::error::{Error, Result};
 use crate::gguf::TensorInfo;
 use crate::model::{
@@ -20,6 +21,9 @@ use ops::Rope;
 
 /// Snapshots of the recurrent state kept for [`Backend::truncate`].
 const MAX_CHECKPOINTS: usize = 3;
+
+/// Branch tokens whose logits one call returns.
+const MAX_BRANCHES: usize = 16;
 
 /// Decoded small tensors of a [`Pre`].
 struct PreWeights {
@@ -94,6 +98,12 @@ pub struct CpuBackend {
     checkpoints: Vec<(usize, Vec<Recurrent>)>,
     /// The cached tokens, for n-gram embeddings.
     tokens: Vec<TokenId>,
+    /// The branch that each position after the shared ones belongs to, while branches are
+    /// evaluated.
+    owners: Vec<u32>,
+    /// The recurrent state of every branch, which started as a copy of its parent's or of
+    /// the shared one. Empty for models without recurrent layers.
+    branch_states: HashMap<u32, Vec<Recurrent>>,
     n_ctx: usize,
     n_past: usize,
 }
@@ -205,6 +215,8 @@ impl CpuBackend {
             recurrent,
             checkpoints: Vec::new(),
             tokens: Vec::new(),
+            owners: vec![0; n_ctx],
+            branch_states: HashMap::new(),
             n_ctx,
             n_past: 0,
         })
@@ -364,6 +376,7 @@ fn attention_mixer(
     h: &[f32],
     n_past: usize,
     n: usize,
+    branches: Option<(usize, &[BranchToken], &[u32])>,
 ) -> Result<Vec<f32>> {
     let MixerState::Attention {
         q_norm,
@@ -379,8 +392,20 @@ fn attention_mixer(
     let (q_dim, kv_dim, head_dim) = (c.q_dim(), c.kv_dim(), c.head_dim);
     let q_width = if t.gated { 2 * q_dim } else { q_dim };
 
-    let visible = match (&t.indexer, indexer, index_rope) {
-        (Some(it), Some(ix), Some(rope)) => Some(select_positions(model, it, ix, rope, h, n_past, n)?),
+    let visible = match (&t.indexer, indexer, index_rope, branches) {
+        // A branch token sees the shared positions, and after them those of its own branch
+        // and of its parent.
+        (.., Some((base, tokens, owners))) => Some(
+            tokens
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    let own = |p: &usize| owners[*p] == t.branch || (t.parent != 0 && owners[*p] == t.parent);
+                    (0..base).chain((base..=n_past + i).filter(own)).map(|p| p as u32).collect()
+                })
+                .collect(),
+        ),
+        (Some(it), Some(ix), Some(rope), None) => Some(select_positions(model, it, ix, rope, h, n_past, n)?),
         _ => None,
     };
 
@@ -409,8 +434,18 @@ fn attention_mixer(
         let normed = ops::rms_norm(k_new, w, c.norm_eps);
         k_new.copy_from_slice(&normed);
     }
-    rope.apply(&mut q, c.n_head, n_past);
-    rope.apply(k_new, c.n_head_kv, n_past);
+    match branches {
+        None => {
+            rope.apply(&mut q, c.n_head, n_past);
+            rope.apply(k_new, c.n_head_kv, n_past);
+        }
+        Some((_, tokens, _)) => {
+            for ((q, k), t) in q.chunks_exact_mut(q_dim).zip(k_new.chunks_exact_mut(kv_dim)).zip(tokens) {
+                rope.apply(q, c.n_head, t.position);
+                rope.apply(k, c.n_head_kv, t.position);
+            }
+        }
+    }
 
     let mut attn = ops::attention_over(&q, k, v, n_past, c.n_head, c.n_head_kv, head_dim, visible.as_deref());
     for (a, &g) in attn.iter_mut().zip(&gate) {
@@ -643,11 +678,17 @@ fn ple_inject(
     Ok(())
 }
 
-impl Backend for CpuBackend {
-    fn eval(&mut self, tokens: &[TokenId]) -> Result<Vec<f32>> {
+impl CpuBackend {
+    /// Evaluate `tokens`, as branches from the given position if there is one, and return
+    /// the logits after each of the last `n_out` of them.
+    fn run(
+        &mut self,
+        tokens: &[TokenId],
+        n_out: usize,
+        branches: Option<(usize, &[BranchToken])>,
+    ) -> Result<Vec<Vec<f32>>> {
         let model = &*self.model;
         let c = &model.config;
-        check_eval_args(tokens, self.n_past, self.n_ctx, c.n_vocab)?;
         let n = tokens.len();
         let n_past = self.n_past;
         let (n_embd, n_streams) = (c.n_embd, c.n_streams());
@@ -663,7 +704,8 @@ impl Backend for CpuBackend {
             }
         }
 
-        for ((layer, w), rec) in self.layers.iter_mut().zip(&model.tensors.layers).zip(&mut self.recurrent) {
+        let layers = self.layers.iter_mut().zip(&model.tensors.layers).zip(&mut self.recurrent);
+        for (l, ((layer, w), rec)) in layers.enumerate() {
             if let (Some(t), Some(pw)) = (&w.ple, &layer.ple) {
                 ple_inject(model, t, pw, rec, &self.tokens, n_past, &mut x, n)?;
             }
@@ -672,9 +714,22 @@ impl Backend for CpuBackend {
             let (h, inject) = read_residual(model, &w.attn_pre, &layer.attn_pre, &x, n)?;
             let mixed = match &w.mixer {
                 Mixer::Attention(t) => {
-                    attention_mixer(model, t, &mut layer.mixer, &self.rope, self.index_rope.as_ref(), &h, n_past, n)?
+                    let index_rope = self.index_rope.as_ref();
+                    let branches = branches.map(|(base, tokens)| (base, tokens, &self.owners[..]));
+                    attention_mixer(model, t, &mut layer.mixer, &self.rope, index_rope, &h, n_past, n, branches)?
                 }
-                Mixer::Delta(t) => delta_mixer(model, t, &layer.mixer, rec, &h, n)?,
+                Mixer::Delta(t) => match branches {
+                    None => delta_mixer(model, t, &layer.mixer, rec, &h, n)?,
+                    // Every token continues the state of its own branch.
+                    Some((_, tokens)) => {
+                        let mut mixed = Vec::with_capacity(h.len());
+                        for (token, h) in tokens.iter().zip(h.chunks_exact(n_embd)) {
+                            let state = self.branch_states.get_mut(&token.branch).expect("made before the layers");
+                            mixed.extend(delta_mixer(model, t, &layer.mixer, &mut state[l], h, 1)?);
+                        }
+                        mixed
+                    }
+                },
             };
             write_residual(&mut x, &mixed, inject.as_deref(), n_embd);
 
@@ -684,11 +739,45 @@ impl Backend for CpuBackend {
             write_residual(&mut x, &down, inject.as_deref(), n_embd);
         }
 
-        let last = &x[(n - 1) * n_streams * n_embd..];
-        let (h, _) = read_residual(model, &model.tensors.output_pre, &self.output_pre, last, 1)?;
-        let logits = ops::linear_layer(model, &model.tensors.output, &h, 1)?;
         self.n_past += n;
-        Ok(logits)
+        if n_out == 0 {
+            return Ok(Vec::new());
+        }
+        let last = &x[(n - n_out) * n_streams * n_embd..];
+        let (h, _) = read_residual(model, &model.tensors.output_pre, &self.output_pre, last, n_out)?;
+        let logits = ops::linear_layer(model, &model.tensors.output, &h, n_out)?;
+        Ok(logits.chunks_exact(c.n_vocab).map(<[f32]>::to_vec).collect())
+    }
+}
+
+impl Backend for CpuBackend {
+    fn eval(&mut self, tokens: &[TokenId]) -> Result<Vec<f32>> {
+        check_eval_args(tokens, self.n_past, self.n_ctx, self.model.config.n_vocab)?;
+        Ok(self.run(tokens, 1, None)?.pop().expect("one row of logits"))
+    }
+
+    fn max_branches(&self) -> usize {
+        // Branches share the cached keys and values, and have recurrent states of their
+        // own. Positions chosen for one sequence of tokens, and embeddings of its n-grams,
+        // are not kept per branch.
+        let c = &self.model.config;
+        if c.sparse.is_some() || c.ple.is_some() { 0 } else { MAX_BRANCHES }
+    }
+
+    fn eval_branches(&mut self, base: usize, tokens: &[BranchToken], n_out: usize) -> Result<Vec<Vec<f32>>> {
+        let n_vocab = self.model.config.n_vocab;
+        check_branch_args(base, tokens, n_out, self.n_past, self.n_ctx, n_vocab, self.max_branches())?;
+        if self.model.config.is_recurrent() {
+            for (branch, parent) in new_branches(tokens, |b| self.branch_states.contains_key(&b))? {
+                let state = self.branch_states.get(&parent).unwrap_or(&self.recurrent).clone();
+                self.branch_states.insert(branch, state);
+            }
+        }
+        for (owner, t) in self.owners[self.n_past..].iter_mut().zip(tokens) {
+            *owner = t.branch;
+        }
+        let ids: Vec<TokenId> = tokens.iter().map(|t| t.token).collect();
+        self.run(&ids, n_out, Some((base, tokens)))
     }
 
     fn n_past(&self) -> usize {
@@ -699,10 +788,15 @@ impl Backend for CpuBackend {
         self.n_ctx
     }
 
+    fn forget_branches(&mut self, branches: &[u32]) {
+        self.branch_states.retain(|branch, _| !branches.contains(branch));
+    }
+
     fn truncate(&mut self, n: usize) {
         if n >= self.n_past {
             return;
         }
+        self.branch_states.clear();
         if !self.model.config.is_recurrent() {
             self.n_past = n;
             return;

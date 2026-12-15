@@ -33,7 +33,7 @@ const END_OF_TURN_TEXTS: &[&str] = &[
 
 /// The GPT-2 byte-to-unicode table: printable Latin-1 bytes map to themselves, everything
 /// else to consecutive code points from U+0100.
-fn byte_to_char() -> [char; 256] {
+pub(crate) fn byte_to_char() -> [char; 256] {
     let printable = |b: u32| (0x21..=0x7E).contains(&b) || (0xA1..=0xAC).contains(&b) || (0xAE..=0xFF).contains(&b);
     let mut table = ['\0'; 256];
     let mut n = 0;

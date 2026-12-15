@@ -49,6 +49,16 @@ pub struct AppState {
     /// Speculative decoding for requests that do not set `draft` themselves: the most
     /// tokens to guess ahead, 0 for none.
     pub draft: usize,
+    /// Planned parallel decoding: whether requests that do not set `parallel` themselves
+    /// use it, and its settings.
+    pub parallel: bool,
+    pub parallel_params: magma::plan::ParallelParams,
+    /// The most tokens of a reply to requests that set no limit themselves; `None` for
+    /// the rest of the context.
+    pub max_tokens: Option<usize>,
+    /// Reasoning level for chat requests that say nothing about reasoning; `None` leaves
+    /// it to the chat template.
+    pub reasoning_effort: Option<String>,
     created: u64,
     counter: AtomicU64,
 }
@@ -62,6 +72,10 @@ impl AppState {
             model_id,
             log_prompts: false,
             draft: 0,
+            parallel: false,
+            parallel_params: Default::default(),
+            max_tokens: None,
+            reasoning_effort: None,
             created: unix_time(),
             counter: AtomicU64::new(0),
         }
@@ -130,7 +144,7 @@ async fn chat_completions(State(state): State<Arc<AppState>>, body: Bytes) -> Re
     let messages = request.messages()?;
     let (tools, choice) = request.options.tools()?;
     let mut text = template
-        .render_with(&messages, &tools, true, &request.template_variables()?)
+        .render_with(&messages, &tools, true, &request.template_variables(state.reasoning_effort.as_deref())?)
         .map_err(|e| ApiError::invalid(e.to_string()))?;
 
     let mut plan = Plan {
@@ -274,6 +288,13 @@ async fn respond(
     let mut params = options.generate_params(n_ctx - prompt.len(), fallback_seed)?;
     if options.draft.is_none() {
         params.draft = state.draft;
+    }
+    if let (None, None, Some(limit)) = (options.max_tokens, options.max_completion_tokens, state.max_tokens) {
+        params.max_tokens = params.max_tokens.min(limit);
+    }
+    // A plan replaces the model's own reasoning, so it is not made where that was asked for.
+    if options.parallel.unwrap_or(state.parallel) && plan.reasoning != Some(true) {
+        params.parallel = Some(state.parallel_params.clone());
     }
     let mut reply = Reply {
         think: plan.reasoning.map(ThinkStream::new),
