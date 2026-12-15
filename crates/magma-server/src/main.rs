@@ -25,9 +25,15 @@ struct Args {
     host: std::net::IpAddr,
     #[arg(short, long, default_value_t = 8080)]
     port: u16,
-    /// Context size in tokens.
+    /// Context size in tokens, of each slot.
     #[arg(short, long, default_value_t = 4096)]
     ctx: usize,
+    /// Requests generated at the same time, each in a slot with a cache of its own (Vulkan
+    /// only). A step for several costs little more than one for a single request, so the
+    /// throughput grows with the slots that are busy, best in multiples of four; each slot
+    /// takes the video memory of a cache of `--ctx` positions.
+    #[arg(short = 's', long, default_value_t = 1)]
+    slots: usize,
     #[arg(long, value_enum, default_value_t = BackendKind::Vulkan)]
     backend: BackendKind,
     /// Model name reported by the API (defaults to the file name without extension).
@@ -53,19 +59,29 @@ fn main() -> Result<()> {
     let config = magma::config::Config::load(args.config.as_deref())?;
 
     let model = Arc::new(Model::open(&args.model).with_context(|| format!("loading {}", args.model.display()))?);
-    let backend: Box<dyn Backend> = match args.backend {
-        BackendKind::Cpu => Box::new(CpuBackend::new(model.clone(), args.ctx)?),
+    anyhow::ensure!(args.slots >= 1, "--slots must be at least 1");
+    let engine = match args.backend {
+        BackendKind::Cpu => {
+            anyhow::ensure!(args.slots == 1, "the CPU backend serves one slot only");
+            let backend: Box<dyn Backend> = Box::new(CpuBackend::new(model.clone(), args.ctx)?);
+            Engine::new(model.tokenizer.clone(), backend)
+        }
         BackendKind::Vulkan => {
-            let backend = VkBackend::new(model.clone(), args.ctx, &GpuOptions::from_env())?;
+            let backend = VkBackend::with_slots(model.clone(), args.ctx, args.slots, &GpuOptions::from_env())?;
             eprintln!(
                 "{}: {:.2} GiB of video memory in use",
                 backend.gpu().name(),
                 backend.device_bytes() as f64 / (1u64 << 30) as f64
             );
-            Box::new(backend)
+            if args.slots == 1 {
+                Engine::new(model.tokenizer.clone(), Box::new(backend))
+            } else {
+                Engine::with_slots(model.tokenizer.clone(), Box::new(backend))
+            }
         }
-    };
-    let n_ctx = backend.n_ctx();
+    }
+    .context("starting the worker threads")?;
+    let n_ctx = engine.n_ctx();
     let template = ChatTemplate::from_tokenizer(&model.tokenizer)?;
     if template.is_none() {
         eprintln!("warning: the model has no chat template; /v1/chat/completions is unavailable");
@@ -75,7 +91,6 @@ fn main() -> Result<()> {
             .file_stem()
             .map_or_else(|| model.config.name.clone(), |s| s.to_string_lossy().into_owned())
     });
-    let engine = Engine::new(model.tokenizer.clone(), backend).context("starting the worker thread")?;
     let mut state = AppState::new(engine, model.tokenizer.clone(), template, model_id.clone());
     state.log_prompts = args.log_prompts;
     state.draft = config.draft();
@@ -107,7 +122,11 @@ fn main() -> Result<()> {
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .with_context(|| format!("listening on {addr}"))?;
-        eprintln!("serving `{model_id}` (context {n_ctx}) at http://{addr}/v1");
+        let slots = match args.slots {
+            1 => String::new(),
+            n => format!(", {n} slots"),
+        };
+        eprintln!("serving `{model_id}` (context {n_ctx}{slots}) at http://{addr}/v1");
         axum::serve(listener, router(state))
             .with_graceful_shutdown(async {
                 let _ = tokio::signal::ctrl_c().await;

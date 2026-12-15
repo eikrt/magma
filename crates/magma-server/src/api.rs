@@ -108,9 +108,16 @@ pub struct CommonOptions {
     /// Extension: planned parallel decoding, which outlines the answer and then writes its
     /// parts side by side (the default and the settings come from the server's
     /// configuration file). Faster for long answers, but changes the output. Not used with
-    /// tools, a response format or reasoning.
+    /// tools or a response format; a model that reasons does so first, as usual.
     #[serde(default)]
     pub parallel: Option<bool>,
+    /// llama.cpp's: the slot to serve the request in, to find its cache there (a server
+    /// with several slots; others are ignored, as is a slot that does not exist).
+    /// `cache_prompt` is accepted and ignored: the cache is always used.
+    #[serde(default)]
+    pub id_slot: Option<i64>,
+    #[serde(default)]
+    pub cache_prompt: Option<bool>,
     pub stop: Option<Stop>,
     #[serde(default)]
     pub stream: bool,
@@ -262,6 +269,7 @@ impl CommonOptions {
             constraint: None,
             draft: self.draft.map_or(0, |d| usize::try_from(d).unwrap_or(usize::MAX)),
             parallel: None,
+            plan_after: None,
         })
     }
 
@@ -563,6 +571,27 @@ pub struct Timings {
     pub predicted_ms: f64,
     pub predicted_per_token_ms: f64,
     pub predicted_per_second: f64,
+    /// The slot that served the request (with several).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id_slot: Option<usize>,
+    /// Planned parallel decoding: the parts written side by side, their tokens, and the
+    /// time and speed of that phase alone. Absent for an answer without a plan.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub parallel_parts: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub parallel_n: usize,
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    pub parallel_ms: f64,
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    pub parallel_per_second: f64,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+fn is_zero_f64(n: &f64) -> bool {
+    *n == 0.0
 }
 
 impl Timings {
@@ -586,6 +615,32 @@ impl Timings {
             predicted_ms,
             predicted_per_token_ms: ratio(predicted_ms, predicted_n as f64),
             predicted_per_second: ratio(predicted_n as f64 * 1e3, predicted_ms),
+            id_slot: None,
+            parallel_parts: 0,
+            parallel_n: 0,
+            parallel_ms: 0.0,
+            parallel_per_second: 0.0,
+        }
+    }
+
+    /// With the slot that served the request.
+    pub fn slot(self, id_slot: Option<usize>) -> Self {
+        Self { id_slot, ..self }
+    }
+
+    /// With the phase of planned parallel decoding: `parts` written side by side, `n`
+    /// tokens in `time`.
+    pub fn parallel(self, parts: usize, n: usize, time: Duration) -> Self {
+        if parts == 0 {
+            return self;
+        }
+        let ms = time.as_secs_f64() * 1e3;
+        Self {
+            parallel_parts: parts,
+            parallel_n: n,
+            parallel_ms: ms,
+            parallel_per_second: if n > 0 && ms > 0.0 { n as f64 * 1e3 / ms } else { 0.0 },
+            ..self
         }
     }
 

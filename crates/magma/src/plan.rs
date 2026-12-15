@@ -20,9 +20,11 @@
 //! model (see [`crate::backend::Backend::eval_branches`]); otherwise, or when the outline
 //! has a single line, generation proceeds as usual.
 
-use std::time::Instant;
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use crate::backend::BranchToken;
+use crate::draft::{self, Pace};
 use crate::error::Result;
 use crate::sampler::{Sampler, SamplerParams};
 use crate::session::{GenerateOutput, GenerateParams, Session, StopMatcher, StopReason};
@@ -100,6 +102,8 @@ const SIZED_CHUNK_MIN: usize = 48;
 /// is written at the speed of ordinary decoding, and the lengths planned say little about
 /// the lengths written.
 const STRAGGLER_SLACK: (usize, usize) = (3, 2);
+/// The most tokens guessed ahead while the outline is written.
+const OUTLINE_DRAFT: usize = 3;
 /// What separates the parts in the answer.
 const SEPARATOR: &str = "\n\n";
 /// How a part's heading starts; a part ends where the model starts the next one.
@@ -188,6 +192,20 @@ fn outline_request(max_parts: usize, sizing: Option<&Sizing>) -> String {
          at most {max_parts} lines. An answer of a sentence or two has no parts: its outline is the single line \
          \"1. {DIRECT}\".\n1."
     )
+}
+
+/// Guess up to `max` tokens that follow the outline `text` (with `seq`, the whole sequence,
+/// in tokens): after a line, the next line's number; else what followed the last tokens
+/// where they occurred before (see [`draft::lookup`]).
+fn outline_guess(tokenizer: &Tokenizer, text: &[u8], seq: &[TokenId], max: usize) -> Vec<TokenId> {
+    let text = String::from_utf8_lossy(text);
+    if text.ends_with('\n') && !text.ends_with("\n\n") {
+        let lines = text.split('\n').filter(|line| outline_line(line).is_some()).count();
+        let mut next = tokenizer.encode(&format!("{}.", lines + 1), false, false);
+        next.truncate(max);
+        return next;
+    }
+    draft::lookup(seq, max)
 }
 
 /// What follows the prompt once the outline is known and is shared by all parts.
@@ -436,6 +454,14 @@ impl Session {
         });
         let mut reply = Vec::new();
         for _ in 0..ESTIMATE_TOKENS {
+            // A count does not start with a zero, which small models like to write first.
+            if !reply.iter().any(u8::is_ascii_digit) {
+                for (id, logit) in logits.iter_mut().enumerate() {
+                    if tokenizer.piece(id as TokenId).trim_ascii_start().first() == Some(&b'0') {
+                        *logit = f32::NEG_INFINITY;
+                    }
+                }
+            }
             let token = sampler.sample(&logits, &self.tokens);
             if tokenizer.is_end(token) || tokenizer.is_special(token) {
                 break;
@@ -460,14 +486,24 @@ impl Session {
         par: &ParallelParams,
         on_text: &mut dyn FnMut(&str) -> bool,
     ) -> Result<Option<GenerateOutput>> {
+        let trace = std::env::var_os("MAGMA_PLAN_TRACE").is_some();
+        let skip = |why: &str| {
+            if trace {
+                eprintln!("[plan] written as usual: {why}");
+            }
+            Ok(None)
+        };
         let max_parts = par.max_chunks.min(self.backend.max_branches());
-        if max_parts < 2 || params.constraint.is_some() || params.max_tokens < 2 * MIN_CHUNK {
-            return Ok(None);
+        if max_parts < 2 {
+            return skip("the backend cannot write parts side by side");
+        }
+        if params.constraint.is_some() || params.max_tokens < 2 * MIN_CHUNK {
+            return skip("a constraint, or too few tokens allowed");
         }
         let n_ctx = self.backend.n_ctx();
         let request = tokenizer.encode(&outline_request(max_parts, None), false, false);
         if prompt.len() + request.len() + par.plan_tokens + 2 * MIN_CHUNK > n_ctx {
-            return Ok(None);
+            return skip("no room in the context");
         }
 
         let start = Instant::now();
@@ -487,6 +523,8 @@ impl Session {
             plan_tokens: 0,
             seams_repaired: 0,
             estimated_words: None,
+            parallel_tokens: 0,
+            parallel_time: Duration::ZERO,
         };
         let Some((_, cached_tokens)) = primed else {
             return Ok(Some(output(String::new(), StopReason::Cancelled, 0, Instant::now())));
@@ -497,7 +535,6 @@ impl Session {
             Ok(Some(output(text, StopReason::Cancelled, cached_tokens, gen_start)))
         };
 
-        let trace = std::env::var_os("MAGMA_PLAN_TRACE").is_some();
         let mut mark = Instant::now();
         let mut lap = |what: &str| {
             if trace {
@@ -511,7 +548,8 @@ impl Session {
         let sizing = match estimated_words.map(|words| Sizing::new(calibrated(words).min(params.max_tokens), max_parts)) {
             Some(None) => {
                 self.truncate(prompt.len());
-                return Ok(None);
+                let words = estimated_words.unwrap_or(0);
+                return skip(&format!("the model expects {words} words, {} after calibration", calibrated(words)));
             }
             Some(sizing) => sizing,
             None => None,
@@ -528,7 +566,7 @@ impl Session {
                 let request = tokenizer.encode(&outline_request(max_parts, Some(s)), false, false);
                 if prompt.len() + request.len() + plan_limit + 2 * MIN_CHUNK > n_ctx {
                     self.truncate(prompt.len());
-                    return Ok(None);
+                    return skip("no room in the context for the outline");
                 }
                 self.prime(&[prompt, &request].concat())?.0
             }
@@ -540,9 +578,21 @@ impl Session {
         let mut sampler = Sampler::new(params.sampler.clone());
         let mut outline = b"1.".to_vec();
         let mut plan_tokens = 0;
+        // Guesses at what comes next are checked along with each token, as in speculative
+        // decoding (see `Session::generate`): it changes nothing but the speed. At the end of
+        // a line, the next line's number is all but certain, and headings often repeat the
+        // words of the question. The sequence so far: the cache holds it up to its last
+        // token, or, while guesses are being checked, all of it and the guesses that are
+        // left, whose logits wait in `rows`.
+        let mut seq = self.tokens.clone();
+        let mut guesses: VecDeque<TokenId> = VecDeque::new();
+        let mut rows: VecDeque<Vec<f32>> = VecDeque::new();
+        let max_draft = self.backend.max_draft().min(OUTLINE_DRAFT);
+        let mut pace = Pace::new(max_draft);
+        let mut step_kept = 0;
         let parts = loop {
-            let token = sampler.sample(&logits, &self.tokens);
-            let ended = tokenizer.is_end(token) || plan_tokens == plan_limit || self.tokens.len() == n_ctx;
+            let token = sampler.sample(&logits, &seq);
+            let ended = tokenizer.is_end(token) || plan_tokens == plan_limit || seq.len() >= n_ctx;
             if !ended && !tokenizer.is_special(token) {
                 outline.extend_from_slice(tokenizer.piece(token));
             }
@@ -554,8 +604,59 @@ impl Session {
                 return cancelled(self, String::new());
             }
             plan_tokens += 1;
-            logits = self.eval(&[token])?;
+            seq.push(token);
+            // A right guess: the logits after this token are there already.
+            if guesses.front() == Some(&token) {
+                guesses.pop_front();
+                logits = rows.pop_front().expect("one row of logits per guess");
+                step_kept += 1;
+                if guesses.is_empty() {
+                    pace.kept();
+                }
+                continue;
+            }
+            // A wrong one: the cache goes back to before it, or further if it must.
+            if !guesses.is_empty() {
+                guesses.clear();
+                rows.clear();
+                pace.failed(step_kept);
+                self.truncate(seq.len() - 1);
+            }
+            let from = self.tokens.len();
+            let left = plan_limit.saturating_sub(plan_tokens);
+            let room = n_ctx.saturating_sub(seq.len());
+            let guessed = match pace.take().min(left).min(room) {
+                0 => Vec::new(),
+                n => outline_guess(tokenizer, &outline, &seq, n),
+            };
+            if guessed.is_empty() {
+                for chunk in seq[from..].to_vec().chunks(self.backend.max_batch().max(1)) {
+                    logits = self.eval(chunk)?;
+                }
+                continue;
+            }
+            // One call can give the logits of a few tokens only; more are evaluated ahead.
+            let each = (self.backend.max_draft() + 1).saturating_sub(guessed.len()).max(1);
+            let ahead = (seq.len() - from).saturating_sub(each);
+            for chunk in seq[from..from + ahead].to_vec().chunks(self.backend.max_batch().max(1)) {
+                self.eval(chunk)?;
+            }
+            // Where the cache returns to if a guess is wrong.
+            self.backend.checkpoint();
+            let mut batch = seq[from + ahead..].to_vec();
+            let n_certain = batch.len();
+            batch.extend_from_slice(&guessed);
+            let mut each: VecDeque<_> = self.eval_each(&batch)?.into();
+            each.drain(..n_certain - 1);
+            logits = each.pop_front().expect("one row of logits per token");
+            rows = each;
+            guesses = guessed.into();
+            step_kept = 0;
         };
+        // Guesses that were not reached leave the cache.
+        if self.tokens.len() > seq.len() {
+            self.truncate(seq.len());
+        }
 
         lap(&format!("outline ({plan_tokens} tokens)"));
         // 2. What all parts share, and the room there is for them: every part needs its
@@ -569,12 +670,15 @@ impl Session {
         let room = n_ctx.saturating_sub(prompt.len() + shared.len() + overhead);
         let limit = (params.max_tokens / n.max(1)).min(room / n.max(1));
         let cap = chunk_limit.min(limit);
+        // Whether parts are cut by what the request allows (its length, or the room in the
+        // context), and not only by the plan: only then is the answer cut short.
+        let request_bound = limit <= chunk_limit;
         // A part that reaches its length is brought to the end of its sentence.
         let hard_cap = if par.repair { (cap + REPAIR_TOKENS).min(limit) } else { cap };
         let direct = parts.first().is_some_and(|p| p.trim_end_matches('.').eq_ignore_ascii_case(DIRECT));
         if n < 2 || direct || cap < MIN_CHUNK || headers.iter().any(Vec::is_empty) {
             self.truncate(prompt.len());
-            return Ok(None);
+            return skip(&format!("an outline of {n} parts {parts:?}, parts of at most {cap} tokens"));
         }
         self.prime(&[prompt, &shared].concat())?;
         lap(&format!("shared text ({} tokens)", shared.len()));
@@ -582,7 +686,13 @@ impl Session {
         self.backend.checkpoint();
         let base = self.tokens.len();
 
-        // 3. The parts, side by side: one token of each per step, after their headings.
+        // 3. The parts: one token of each per step, after their headings. A step costs about
+        //    the same for any number of tokens up to the next multiple of the backend's token
+        //    group, so as many parts are written at a time as fill whole groups, the first
+        //    ones first; a part that waits keeps its next token until there is room. Once
+        //    fewer than a group are left, they are all written.
+        let width = par.max_chunks.min(self.backend.max_branches()).max(1);
+        let group = self.backend.token_group().max(1);
         let mut branches: Vec<Branch> = (0..n)
             .map(|i| Branch {
                 id: i as u32 + 1,
@@ -615,29 +725,38 @@ impl Session {
         for (b, header) in branches.iter_mut().zip(&headers) {
             step.push(b.at(header[header.len() - 1]));
         }
-        let mut rows = self.eval_branches(base, &step, n)?;
+        let rows = self.eval_branches(base, &step, n)?;
         lap(&format!("headings ({} tokens)", step.len()));
-        let mut active: Vec<usize> = (0..n).collect();
+        let parts_start = Instant::now();
+        // The logits after each part's latest token, until they are sampled.
+        let mut fresh: Vec<Option<Vec<f32>>> = rows.into_iter().map(Some).collect();
         let mut full = false;
+        let mut front = Front::default();
+        // The opening that a part gets instead of its first sentence, and whether its seam
+        // with the part before it is settled.
+        let mut openings: Vec<Option<String>> = vec![None; n];
+        let mut mended = vec![false; n];
+        let mut seams_repaired = 0;
+        let mut repair_budget = params.max_tokens / REPAIR_TOKENS;
         // Per width: steps, time evaluating, time on the host between evaluations.
         let mut widths = vec![(0usize, 0f64, 0f64); n + 1];
         let mut host = Instant::now();
         loop {
             // The lengths of the parts that have ended decide how long the others may get.
+            let ended = branches.iter().filter(|b| b.end.is_some()).count();
             let (cap, hard_cap) = match &sizing {
-                Some(_) if 2 * (n - active.len()) >= n => {
-                    let mut ended: Vec<usize> =
-                        branches.iter().filter(|b| b.end.is_some()).map(|b| b.n_generated).collect();
-                    ended.sort_unstable();
-                    let middle = ended[ended.len() / 2];
+                Some(_) if 2 * ended >= n => {
+                    let mut lens: Vec<usize> = branches.iter().filter(|b| b.end.is_some()).map(|b| b.n_generated).collect();
+                    lens.sort_unstable();
+                    let middle = lens[lens.len() / 2];
                     let cap = cap.min((middle * STRAGGLER_SLACK.0 / STRAGGLER_SLACK.1).max(MIN_CHUNK));
                     (cap, if par.repair { (cap + REPAIR_TOKENS).min(limit) } else { cap })
                 }
                 _ => (cap, hard_cap),
             };
-            for (&i, row) in active.iter().zip(&rows) {
-                let b = &mut branches[i];
-                let token = b.sampler.sample(row, &b.fed);
+            for (b, row) in branches.iter_mut().zip(&mut fresh) {
+                let Some(row) = row.take() else { continue };
+                let token = b.sampler.sample(&row, &b.fed);
                 if tokenizer.is_end(token) {
                     b.finish(End::Finished);
                     continue;
@@ -652,24 +771,34 @@ impl Session {
                 }
                 b.pending = Some(token);
             }
-            // The first part follows nothing that could change, so it is passed on as it
-            // is written.
-            answer.extend_to(0, branches[0].settled());
-            if answer.cancelled {
-                let text = std::mem::take(&mut answer.text);
-                return cancelled(self, text);
+            // A stop string ends the answer in its part: the parts after it are not needed.
+            if let Some(stop) = branches.iter().position(|b| b.end == Some(End::Stopped)) {
+                for b in branches[stop + 1..].iter_mut().filter(|b| b.end.is_none()) {
+                    b.finish(End::Capped);
+                }
             }
-            active.retain(|&i| branches[i].end.is_none());
-            if active.is_empty() {
+            let open: Vec<usize> = (0..n).filter(|&i| branches[i].end.is_none()).collect();
+            if !open.is_empty() {
+                // Pass on what is settled: the parts in order, each as it is written once it
+                // is known how it follows the one before.
+                let pass = Pass { tokenizer, params, par, base, parts: &parts, full };
+                self.pass_on(&pass, &mut branches, &mut front, &mut openings, &mut mended, &mut repair_budget, &mut seams_repaired, &mut answer)?;
+                if answer.cancelled {
+                    let text = std::mem::take(&mut answer.text);
+                    return cancelled(self, text);
+                }
+            }
+            if open.is_empty() {
                 break;
             }
-            if self.backend.n_past() + active.len() + overhead / 2 > n_ctx {
-                active.iter().for_each(|&i| branches[i].finish(End::Capped));
+            let k = side_by_side(open.len(), width, group);
+            if self.backend.n_past() + k + overhead / 2 > n_ctx {
+                open.iter().for_each(|&i| branches[i].finish(End::Capped));
                 full = true;
                 break;
             }
             step.clear();
-            for &i in &active {
+            for &i in &open[..k] {
                 let b = &mut branches[i];
                 let token = b.pending.take().expect("an unfinished part has a next token");
                 b.fed.push(token);
@@ -677,11 +806,16 @@ impl Session {
             }
             let host_ms = host.elapsed().as_secs_f64() * 1e3;
             let eval = Instant::now();
-            rows = self.eval_branches(base, &step, step.len())?;
+            let rows = self.eval_branches(base, &step, step.len())?;
+            for (&i, row) in open[..k].iter().zip(rows) {
+                fresh[i] = Some(row);
+            }
             let w = &mut widths[step.len()];
             *w = (w.0 + 1, w.1 + eval.elapsed().as_secs_f64() * 1e3, w.2 + host_ms);
             host = Instant::now();
         }
+        let parallel_time = parts_start.elapsed();
+        let n_tokens: usize = branches.iter().map(|b| b.n_generated).sum();
         if trace {
             for (width, &(steps, eval, host)) in widths.iter().enumerate().filter(|(_, w)| w.0 > 0) {
                 eprintln!(
@@ -692,64 +826,178 @@ impl Session {
                 );
             }
             let lens: Vec<usize> = branches.iter().map(|b| b.n_generated).collect();
-            eprintln!("[plan]   part lengths {lens:?}, cap {cap}, hard cap {hard_cap}");
+            eprintln!("[plan]   part lengths {lens:?}, cap {cap}, hard cap {hard_cap}, {n_tokens} tokens");
         }
         lap("parts");
 
-        // 4. The answer: the parts in order, up to one that a stop string ended, without
-        //    those that are empty.
+        // 4. The rest of the answer: the parts after the last one passed on, up to one that a
+        //    stop string ended, without those that are empty, their seams mended together.
         let stopped_at = branches.iter().position(|b| b.end == Some(End::Stopped));
-        let used: Vec<usize> =
-            (0..stopped_at.map_or(n, |i| i + 1)).filter(|&i| !branches[i].settled().is_empty()).collect();
-        let mut texts: Vec<String> = branches.iter().map(|b| b.settled().to_string()).collect();
-        let n_tokens: usize = branches.iter().map(|b| b.n_generated).sum();
-        let mut seams_repaired = 0;
+        let last = stopped_at.map_or(n, |i| i + 1);
+        let used: Vec<usize> = (front.next..last).filter(|&i| !branches[i].settled().is_empty()).collect();
+        let mut pairs = Vec::new();
+        let mut prev = front.prev;
+        for &i in &used {
+            if let Some(after) = prev.filter(|_| !mended[i] && par.repair && !full) {
+                pairs.push((after, i));
+            }
+            prev = Some(i);
+        }
+        let pass = Pass { tokenizer, params, par, base, parts: &parts, full };
+        for ((_, part), opening) in pairs.iter().zip(self.mend(&pass, &mut branches, &pairs, &mut repair_budget)?) {
+            seams_repaired += usize::from(opening.is_some());
+            openings[*part] = opening;
+        }
+        mended.iter_mut().for_each(|m| *m = true);
+        lap(&format!("seams ({} at the end)", pairs.len()));
+        self.pass_on(&pass, &mut branches, &mut front, &mut openings, &mut mended, &mut repair_budget, &mut seams_repaired, &mut answer)?;
+        self.truncate(prompt.len());
 
-        // 5. The seams: each part is continued with the heading and the opening of the part
-        //    that follows it, which shows how well that opening fits what precedes it. One
-        //    that does not is written again there, a sentence long.
+        let shown_last = front.prev.and_then(|i| branches[i].end);
+        let stop_reason = match (answer.cancelled, full, stopped_at, shown_last) {
+            (true, ..) => StopReason::Cancelled,
+            (_, true, ..) => StopReason::ContextFull,
+            (_, _, Some(_), _) => StopReason::StopString,
+            (_, _, None, Some(End::Capped)) if request_bound => StopReason::MaxTokens,
+            _ => StopReason::EndToken,
+        };
+        let text = std::mem::take(&mut answer.text);
+        Ok(Some(GenerateOutput {
+            outline: parts,
+            plan_tokens,
+            seams_repaired,
+            estimated_words,
+            parallel_tokens: n_tokens,
+            parallel_time,
+            ..output(text, stop_reason, cached_tokens, gen_start)
+        }))
+    }
+
+    /// Pass on as much of the answer as is settled: the parts in order, from the one at
+    /// `front`. A part is passed on as it is written once its seam with the part before it
+    /// is mended, which waits until that part has ended and this one has written its first
+    /// sentence; one that ends without text is left out, and one that a stop string ended
+    /// is the last.
+    #[allow(clippy::too_many_arguments)]
+    fn pass_on(
+        &mut self,
+        pass: &Pass<'_>,
+        branches: &mut [Branch],
+        front: &mut Front,
+        openings: &mut [Option<String>],
+        mended: &mut [bool],
+        repair_budget: &mut usize,
+        seams_repaired: &mut usize,
+        answer: &mut Answer<'_>,
+    ) -> Result<()> {
+        let n = branches.len();
+        while !front.done && front.next < n {
+            let i = front.next;
+            if !front.live {
+                let b = &branches[i];
+                if b.end.is_some() && b.settled().is_empty() {
+                    front.next += 1;
+                    continue;
+                }
+                if let Some(after) = front.prev.filter(|_| !mended[i] && pass.par.repair && !pass.full) {
+                    let started = b.fed.len() >= SEAM_WINDOW && split_first_sentence(b.settled()).is_some();
+                    if b.end.is_none() && !started {
+                        return Ok(());
+                    }
+                    let opening = self.mend(pass, branches, &[(after, i)], repair_budget)?.remove(0);
+                    *seams_repaired += usize::from(opening.is_some());
+                    openings[i] = opening;
+                }
+                mended[i] = true;
+                front.live = true;
+                front.from = answer.text.len();
+            }
+            let b = &branches[i];
+            let text = shown(b, openings[i].as_deref());
+            if !text.is_empty() {
+                let lead = if front.prev.is_some() { SEPARATOR } else { "" };
+                answer.extend_to(front.from, &format!("{lead}{text}"));
+                if answer.cancelled {
+                    return Ok(());
+                }
+            }
+            if b.end.is_none() {
+                return Ok(());
+            }
+            if !text.is_empty() {
+                front.prev = Some(i);
+            }
+            front.done = b.end == Some(End::Stopped);
+            front.live = false;
+            front.next += 1;
+        }
+        Ok(())
+    }
+
+    /// Check the seams where each later part of `pairs` follows the earlier one: the earlier
+    /// part is continued with the heading and the opening of the later one, which shows how
+    /// well that opening fits what precedes it. One that does not is written again there, a
+    /// sentence long. Returns for each pair the opening that replaces the later part's
+    /// first sentence, if one was written again. The earlier parts take no part in the
+    /// answer's writing any more.
+    fn mend(
+        &mut self,
+        pass: &Pass<'_>,
+        branches: &mut [Branch],
+        pairs: &[(usize, usize)],
+        budget: &mut usize,
+    ) -> Result<Vec<Option<String>>> {
+        let Pass { tokenizer, params, base, parts, .. } = *pass;
+        let n = branches.len();
+        // Writing openings again may not take the answer past its length.
+        let written: usize = branches.iter().map(|b| b.n_generated).sum();
+        *budget = (*budget).min(params.max_tokens.saturating_sub(written) / REPAIR_TOKENS);
+        let mut openings = vec![None; pairs.len()];
         let mut seams = Vec::new();
-        for pair in used.windows(2).filter(|_| par.repair && !full) {
-            let (after, part) = (pair[0], pair[1]);
+        let mut step = Vec::new();
+        for (k, &(after, part)) in pairs.iter().enumerate() {
             // What the model wrote after the earlier part's text is usually the beginning of
             // the heading that ended it. The token that ended it was not evaluated.
             let unfed = branches[after].pending;
             let raw = tokenizer.decode(&[&branches[after].fed[..], unfed.as_slice()].concat(), true);
-            let header = part_header(part, &parts);
-            let rest = raw.trim_start().strip_prefix(texts[after].as_str()).and_then(|tail| header.strip_prefix(tail));
+            let header = part_header(part, parts);
+            let written = branches[after].settled().to_string();
+            let rest = raw.trim_start().strip_prefix(written.as_str()).and_then(|tail| header.strip_prefix(tail));
             let lead = match rest {
                 Some(rest) => [unfed.as_slice(), &tokenizer.encode(rest, false, false)].concat(),
                 None => Vec::new(),
             };
             let opening: Vec<TokenId> = branches[part].fed.iter().copied().take(SEAM_WINDOW).collect();
-            if lead.is_empty() || opening.is_empty() || split_first_sentence(&texts[part]).is_none() {
+            if lead.is_empty() || opening.is_empty() || split_first_sentence(branches[part].settled()).is_none() {
                 continue;
             }
             let b = &mut branches[after];
             step.clear();
             step.extend(lead.iter().map(|&t| b.at(t)));
             let start = self.eval_branches(base, &step, 1)?.pop().expect("one row of logits");
-            seams.push(Seam {
-                part,
-                after,
-                opening,
-                fit: 1.0,
-                logits: start.clone(),
-                start,
-                text: String::new(),
-                writing: false,
-                sampler: Sampler::new(params.sampler.clone()),
-                decoder: StreamDecoder::new(),
-            });
+            seams.push((
+                k,
+                Seam {
+                    part,
+                    after,
+                    opening,
+                    fit: 1.0,
+                    logits: start.clone(),
+                    start,
+                    text: String::new(),
+                    writing: false,
+                    sampler: Sampler::new(params.sampler.clone()),
+                    decoder: StreamDecoder::new(),
+                },
+            ));
         }
-        lap(&format!("seam leads ({} seams)", seams.len()));
         // Branches for the openings: those that are checked, then those that are written.
         let probe = |seam: &Seam| (n + 1 + seam.part) as u32;
         let rewrite = |seam: &Seam| (2 * n + 1 + seam.part) as u32;
         for t in 0..SEAM_WINDOW {
             step.clear();
             let mut fed = Vec::new();
-            for (i, seam) in seams.iter_mut().enumerate().filter(|(_, seam)| seam.opening.len() > t) {
+            for (i, (_, seam)) in seams.iter_mut().enumerate().filter(|(_, (_, seam))| seam.opening.len() > t) {
                 seam.fit = seam.fit.min(probability(&seam.logits, seam.opening[t]));
                 if seam.opening.len() > t + 1 && t + 1 < SEAM_WINDOW {
                     step.push(BranchToken {
@@ -766,24 +1014,20 @@ impl Session {
             }
             let rows = self.eval_branches(base, &step, step.len())?;
             for (i, row) in fed.into_iter().zip(rows) {
-                seams[i].logits = row;
+                seams[i].1.logits = row;
             }
         }
-        lap("seam probes");
-        let mut budget = params.max_tokens.saturating_sub(n_tokens) / REPAIR_TOKENS;
-        for seam in &mut seams {
-            seam.writing = seam.fit < SEAM_MIN_PROB && budget > 0;
-            budget -= usize::from(seam.writing);
+        for (_, seam) in &mut seams {
+            seam.writing = seam.fit < SEAM_MIN_PROB && *budget > 0;
+            *budget -= usize::from(seam.writing);
             seam.logits = std::mem::take(&mut seam.start);
         }
-        // Only the parts before openings that are written again are continued from here on.
-        let kept: Vec<u32> = seams.iter().filter(|seam| seam.writing).map(|seam| branches[seam.after].id).collect();
-        let done: Vec<u32> = (1..=2 * n as u32 + 1).filter(|id| !kept.contains(id)).collect();
-        self.backend.forget_branches(&done);
+        let probes: Vec<u32> = seams.iter().map(|(_, seam)| probe(seam)).collect();
+        self.backend.forget_branches(&probes);
         for t in 0..REPAIR_TOKENS {
             step.clear();
             let mut fed = Vec::new();
-            for (i, seam) in seams.iter_mut().enumerate().filter(|(_, seam)| seam.writing) {
+            for (i, (_, seam)) in seams.iter_mut().enumerate().filter(|(_, (_, seam))| seam.writing) {
                 let token = seam.sampler.sample(&seam.logits, &branches[seam.after].fed);
                 if tokenizer.is_special(token) {
                     seam.writing = false;
@@ -811,48 +1055,59 @@ impl Session {
             }
             let rows = self.eval_branches(base, &step, step.len())?;
             for (i, row) in fed.into_iter().zip(rows) {
-                seams[i].logits = row;
+                seams[i].1.logits = row;
             }
         }
-        for seam in &seams {
+        let done: Vec<u32> = seams.iter().flat_map(|(_, seam)| [rewrite(seam), branches[seam.after].id]).collect();
+        self.backend.forget_branches(&done);
+        for (k, seam) in &seams {
             let opening = seam.text.trim();
             // Only a whole sentence replaces one.
-            if let (false, true, Some((_, rest))) =
-                (seam.writing, ends_sentence(opening), split_first_sentence(&texts[seam.part]))
-            {
-                texts[seam.part] = format!("{opening}{rest}");
-                seams_repaired += 1;
+            if !seam.writing && ends_sentence(opening) && !opening.is_empty() {
+                openings[*k] = Some(opening.to_string());
             }
         }
-        lap("seam rewrites");
-        self.truncate(prompt.len());
-
-        for &i in &used {
-            // The first part was passed on already.
-            let from = if i == 0 { 0 } else { answer.text.len() };
-            let lead = if from == 0 { "" } else { SEPARATOR };
-            answer.extend_to(from, &format!("{lead}{}", texts[i]));
-            if answer.cancelled {
-                break;
-            }
-        }
-        let last_end = used.last().and_then(|&i| branches[i].end);
-        let stop_reason = match (answer.cancelled, full, stopped_at, last_end) {
-            (true, ..) => StopReason::Cancelled,
-            (_, true, ..) => StopReason::ContextFull,
-            (_, _, Some(_), _) => StopReason::StopString,
-            (_, _, None, Some(End::Capped)) => StopReason::MaxTokens,
-            _ => StopReason::EndToken,
-        };
-        let text = std::mem::take(&mut answer.text);
-        Ok(Some(GenerateOutput {
-            outline: parts,
-            plan_tokens,
-            seams_repaired,
-            estimated_words,
-            ..output(text, stop_reason, cached_tokens, gen_start)
-        }))
+        Ok(openings)
     }
+}
+
+/// What [`Session::pass_on`] and [`Session::mend`] need of the request and its plan.
+struct Pass<'a> {
+    tokenizer: &'a Tokenizer,
+    params: &'a GenerateParams,
+    par: &'a ParallelParams,
+    base: usize,
+    parts: &'a [String],
+    /// The context is full: nothing more is evaluated.
+    full: bool,
+}
+
+/// How far the answer has been passed on: the parts before `next` are in it (`prev` is the
+/// last of them with text), and with `live` part `next` is being passed on, from byte
+/// `from` of the answer; `done` once a part that a stop string ended is in it.
+#[derive(Debug, Default)]
+struct Front {
+    next: usize,
+    prev: Option<usize>,
+    live: bool,
+    from: usize,
+    done: bool,
+}
+
+/// The text of a part as the answer has it: with `opening` in place of its first sentence.
+fn shown(b: &Branch, opening: Option<&str>) -> String {
+    let text = b.settled();
+    match opening.and_then(|o| split_first_sentence(text).map(|(_, rest)| format!("{o}{rest}"))) {
+        Some(mended) => mended,
+        None => text.to_string(),
+    }
+}
+
+/// How many of `open` parts to write in a step: all, up to `width`, rounded down to whole
+/// groups of `group` tokens once there are more than a group.
+fn side_by_side(open: usize, width: usize, group: usize) -> usize {
+    let k = open.min(width);
+    if k > group { k / group * group } else { k }
 }
 
 #[cfg(test)]
@@ -929,6 +1184,11 @@ mod tests {
         max_branches: usize,
         /// Tokens per call that evaluated branches.
         steps: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+        /// What [`Backend::token_group`] says.
+        group: usize,
+        /// What [`Backend::max_draft`] says, and the guesses checked.
+        draft: usize,
+        guessed: std::sync::Arc<std::sync::Mutex<usize>>,
     }
 
     impl Scripted {
@@ -938,6 +1198,9 @@ mod tests {
                 cache: Vec::new(),
                 max_branches,
                 steps: Default::default(),
+                group: 1,
+                draft: 0,
+                guessed: Default::default(),
             })
         }
 
@@ -988,6 +1251,17 @@ mod tests {
         }
         fn max_batch(&self) -> usize {
             32
+        }
+        fn token_group(&self) -> usize {
+            self.group
+        }
+        fn max_draft(&self) -> usize {
+            self.draft
+        }
+        fn eval_each(&mut self, tokens: &[TokenId]) -> Result<Vec<Vec<f32>>> {
+            assert!(tokens.len() <= self.draft + 1, "more tokens than guesses allow");
+            *self.guessed.lock().unwrap() += tokens.len() - 1;
+            tokens.iter().map(|t| self.eval(std::slice::from_ref(t))).collect()
         }
         fn name(&self) -> &'static str {
             "scripted"
@@ -1090,11 +1364,16 @@ mod tests {
         // Sixteen tokens end inside the second sentence of each part, which is finished.
         let birds = "Birds sing. They fly on and on.";
         assert_eq!(out.text, format!("Cats purr. They nap.\n\nAnd so dogs bark. They run.\n\n{birds}"));
-        assert_eq!(out.stop_reason, StopReason::MaxTokens);
+        // The plan cut the parts, not the request's limit: the answer is not cut short.
+        assert_eq!(out.stop_reason, StopReason::EndToken);
 
         // Without mending, the limit is exact.
         let (out, _) = run(Scripted::new(pets, 16), "Pets?", ParallelParams { repair: false, ..par }, 1000, &[]);
         assert_eq!(out.text, "Cats purr. They\n\nDogs bark. They\n\nBirds sing. They");
+
+        // Parts cut by the request's own limit end it short.
+        let (out, _) = run(Scripted::new(pets, 16), "Pets?", ParallelParams::default(), 48, &[]);
+        assert_eq!((out.outline.len(), out.stop_reason), (3, StopReason::MaxTokens));
     }
 
     #[test]
@@ -1199,7 +1478,7 @@ mod tests {
         // longer of those, and then to the end of their sentence.
         let birds = "Birds sing. They fly on and on. They nest in trees and hedges.";
         assert_eq!(out.text, format!("Cats purr. They nap.\n\nDogs bark. They run.\n\n{birds}"));
-        assert_eq!(out.stop_reason, StopReason::MaxTokens);
+        assert_eq!(out.stop_reason, StopReason::EndToken);
         assert_eq!(session.tokens().len(), "Pets?".len());
 
         // A short answer is written as usual, with no outline at all.
@@ -1236,5 +1515,133 @@ mod tests {
         let (out, _) = run(Scripted::new(two_lines, 16), "Pets?", two, 1000, &[]);
         assert_eq!(out.outline, ["Cats", "Dogs"]);
         assert_eq!(out.text, "Cats purr.\n\nDogs bark.");
+    }
+
+    #[test]
+    fn parts_wait_for_room_in_whole_token_groups() {
+        let par = ParallelParams {
+            repair: false,
+            ..ParallelParams::default()
+        };
+        // Steps cost the same up to a multiple of two tokens: of three parts two are written
+        // at a time, the third once one of them has ended; the answer is the same.
+        let mut backend = Scripted::new(pets, 16);
+        backend.group = 2;
+        let steps = backend.steps.clone();
+        let (out, _) = run(backend, "Pets?", par.clone(), 1000, &[]);
+        let (alone, _) = run(Scripted::new(pets, 16), "Pets?", par, 1000, &[]);
+        assert_eq!(out.text, alone.text);
+        let steps = steps.lock().unwrap();
+        // After the headings (three calls): never three parts at once.
+        assert_eq!(steps[2], 3, "{steps:?}");
+        assert!(steps[3..].iter().all(|&w| w <= 2), "{steps:?}");
+        assert!(steps[3..].iter().filter(|&&w| w == 2).count() > 20, "{steps:?}");
+        assert_eq!(side_by_side(7, 16, 4), 4);
+        assert_eq!(side_by_side(3, 16, 4), 3);
+        assert_eq!(side_by_side(13, 8, 4), 8);
+        assert_eq!(side_by_side(5, 3, 4), 3);
+    }
+
+    #[test]
+    fn later_parts_are_passed_on_while_others_are_still_written() {
+        // The birds take far longer than the cats and the dogs; the dogs are passed on, their
+        // seam mended, before the birds are done.
+        fn slow(text: &str) -> Option<u8> {
+            let birds = "Birds sing. They fly on and on, and on and on, and on and on and on. They nest.";
+            follow(text, "## 3. Birds\n", birds).or_else(|| Some(pets(text))).flatten()
+        }
+        let tokenizer = bytes();
+        let backend = Scripted::new(slow, 16);
+        let steps = backend.steps.clone();
+        let mut session = Session::new(backend);
+        let params = GenerateParams {
+            max_tokens: 1000,
+            sampler: SamplerParams::greedy(),
+            parallel: Some(ParallelParams::default()),
+            ..GenerateParams::default()
+        };
+        let prompt = tokenizer.encode("Pets?", false, false);
+        // The number of evaluations when each piece of text came.
+        let mut seen: Vec<(String, usize)> = Vec::new();
+        let out = session
+            .generate(&tokenizer, &prompt, &params, |t| {
+                if !t.is_empty() {
+                    seen.push((t.to_string(), steps.lock().unwrap().len()));
+                }
+                true
+            })
+            .unwrap();
+        assert!(out.text.contains("And so dogs bark."), "{}", out.text);
+        let total = steps.lock().unwrap().len();
+        let mut so_far = String::new();
+        let mut dogs_at = None;
+        for (piece, at) in &seen {
+            so_far.push_str(piece);
+            if dogs_at.is_none() && so_far.contains("dogs bark") {
+                dogs_at = Some(*at);
+            }
+        }
+        let dogs_at = dogs_at.expect("the dogs were passed on");
+        assert!(dogs_at + 10 < total, "the dogs came after {dogs_at} of {total} evaluations");
+        assert_eq!(so_far, out.text);
+        assert!(out.parallel_tokens > 0 && out.parallel_time > Duration::ZERO);
+    }
+
+    #[test]
+    fn guesses_speed_up_the_outline_but_do_not_change_it() {
+        let par = ParallelParams::default();
+        let (plain, _) = run(Scripted::new(pets, 16), "Pets?", par.clone(), 1000, &[]);
+        let mut backend = Scripted::new(pets, 16);
+        backend.draft = 7;
+        let guessed = backend.guessed.clone();
+        let (drafted, session) = run(backend, "Pets?", par, 1000, &[]);
+        assert_eq!((drafted.text, drafted.outline, drafted.plan_tokens), (plain.text, plain.outline, plain.plan_tokens));
+        // The numbers of the second and third lines at least.
+        assert!(*guessed.lock().unwrap() >= 2);
+        assert_eq!(session.tokens().len(), "Pets?".len());
+        let tokenizer = bytes();
+        assert_eq!(tokenizer.decode(&outline_guess(&tokenizer, b"1. Cats\n2. Dogs\n", &[], 4), false), "3.");
+        assert!(outline_guess(&tokenizer, b"1. Cats\n\n", &[], 4).is_empty());
+    }
+
+    #[test]
+    fn a_model_reasons_first_and_the_answer_after_it_is_planned() {
+        fn thinks(text: &str) -> Option<u8> {
+            follow(text, "## 3. Birds\n", "Birds sing. They nest.")
+                .or_else(|| follow(text, "## 2. Dogs\n", "Dogs bark. They run."))
+                .or_else(|| follow(text, "## 1. Cats\n", "Cats purr. They nap.\n\n## 2. Dogs"))
+                .or_else(|| follow(text, "answer\".\n1.", " Cats\n2. Dogs\n3. Birds\n\nThe"))
+                .or_else(|| follow(text, "Pets?", "Hm, pets.</think>"))
+                .flatten()
+        }
+        let tokenizer = bytes();
+        let mut session = Session::new(Scripted::new(thinks, 16));
+        let params = GenerateParams {
+            max_tokens: 1000,
+            sampler: SamplerParams::greedy(),
+            parallel: Some(ParallelParams {
+                repair: false,
+                ..ParallelParams::default()
+            }),
+            plan_after: Some("</think>".into()),
+            ..GenerateParams::default()
+        };
+        let prompt = tokenizer.encode("Pets?", false, false);
+        let mut streamed = String::new();
+        let out = session
+            .generate(&tokenizer, &prompt, &params, |t| {
+                streamed.push_str(t);
+                true
+            })
+            .unwrap();
+        assert_eq!(out.outline, ["Cats", "Dogs", "Birds"]);
+        assert_eq!(out.text, "Hm, pets.</think>Cats purr. They nap.\n\nDogs bark. They run.\n\nBirds sing. They nest.");
+        assert_eq!(streamed, out.text);
+        assert_eq!(out.stop_reason, StopReason::EndToken);
+
+        // Reasoning that does not end within the limit is all there is.
+        let params = GenerateParams { max_tokens: 5, ..params };
+        let out = session.generate(&tokenizer, &prompt, &params, |_| true).unwrap();
+        assert_eq!((out.text.as_str(), out.stop_reason, out.outline.len()), ("Hm, p", StopReason::MaxTokens, 0));
     }
 }

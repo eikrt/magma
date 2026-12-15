@@ -16,6 +16,8 @@ layout(push_constant) uniform Params {
     uint head_dim;
     uint n_past;
     uint s_stride;
+    uint t_off;  // row of S and O of token 0
+    uint kv_off; // row of V of position 0
 } pc;
 
 shared vec4 part[64u * CHUNK];
@@ -28,7 +30,8 @@ void main() {
     const uint c = gl_WorkGroupID.x % chunks;
     const uint tok = gl_WorkGroupID.y;
     const uint n_vis = pc.n_past + tok + 1u;
-    const uint sb = (tok * pc.n_head + head) * pc.s_stride;
+    const uint row = pc.t_off + tok;
+    const uint sb = (row * pc.n_head + head) * pc.s_stride;
     const uint kv4 = pc.n_head_kv * n4;
     const uint vb = (head / (pc.n_head / pc.n_head_kv)) * n4 + c * CHUNK;
 
@@ -42,7 +45,7 @@ void main() {
             continue; // nothing to read: a position of another branch, mostly
         }
         for (uint j = 0u; j < CHUNK; j++) {
-            acc[j] += wgt * v[p * kv4 + vb + j];
+            acc[j] += wgt * v[(pc.kv_off + p) * kv4 + vb + j];
         }
     }
     for (uint j = 0u; j < CHUNK; j++) {
@@ -55,6 +58,6 @@ void main() {
         for (uint k = 0u; k < 64u; k++) {
             sum += part[k * CHUNK + i];
         }
-        o[(tok * pc.n_head + head) * n4 + c * CHUNK + i] = sum;
+        o[(row * pc.n_head + head) * n4 + c * CHUNK + i] = sum;
     }
 }

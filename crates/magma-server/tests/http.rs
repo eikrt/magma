@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
-use magma::backend::Backend;
+use magma::backend::{Backend, MultiBackend, Work};
 use magma::template::ChatTemplate;
 use magma::tokenizer::{TokenId, Tokenizer, Vocab};
 use magma_server::engine::Engine;
@@ -51,6 +51,70 @@ impl Backend for Counting {
     }
 }
 
+/// [`Counting`] in several slots, evaluated together.
+struct CountingSlots {
+    n_past: Vec<usize>,
+}
+
+impl MultiBackend for CountingSlots {
+    fn n_slots(&self) -> usize {
+        self.n_past.len()
+    }
+    fn n_ctx(&self) -> usize {
+        N_CTX
+    }
+    fn max_batch(&self) -> usize {
+        8
+    }
+    fn max_rows(&self) -> usize {
+        8
+    }
+    fn max_draft(&self) -> usize {
+        0
+    }
+    fn max_branches(&self) -> usize {
+        0
+    }
+    fn keeps_checkpoints(&self) -> bool {
+        false
+    }
+    fn n_past(&self, slot: usize) -> usize {
+        self.n_past[slot]
+    }
+    fn truncate(&mut self, slot: usize, n: usize) {
+        self.n_past[slot] = self.n_past[slot].min(n);
+    }
+    fn checkpoint(&mut self, _: usize) {}
+    fn forget_branches(&mut self, _: usize, _: &[u32]) {}
+    fn check(&self, w: &Work<'_>) -> magma::Result<()> {
+        if w.tokens.is_empty() || self.n_past[w.slot] + w.tokens.len() > N_CTX {
+            return Err(magma::Error::InvalidInput("bad eval".into()));
+        }
+        Ok(())
+    }
+    fn step(&mut self, work: &[Work<'_>]) -> magma::Result<Vec<Vec<Vec<f32>>>> {
+        Ok(work
+            .iter()
+            .map(|w| {
+                let mut one = Counting { n_past: self.n_past[w.slot] };
+                let n = w.tokens.len();
+                let mut rows = Vec::new();
+                for (i, t) in w.tokens.iter().enumerate() {
+                    let logits = one.eval(std::slice::from_ref(t)).unwrap();
+                    if i >= n - w.n_out {
+                        rows.push(logits);
+                    }
+                }
+                self.n_past[w.slot] = one.n_past;
+                rows
+            })
+            .collect())
+    }
+    fn name(&self) -> &'static str {
+        "counting"
+    }
+}
+
 /// 0..=25: a..z, 26 `<|end|>` (end of turn), 27 `<|user|>`, 28 `<|assistant|>`, 29 `<|system|>`.
 /// With the counting backend an assistant turn therefore reads "abc...z" and then ends.
 ///
@@ -89,6 +153,25 @@ fn app_with(template_extra: Option<&str>) -> axum::Router {
     });
     let engine = Engine::new(tokenizer.clone(), Box::new(Counting { n_past: 0 })).unwrap();
     router(Arc::new(AppState::new(engine, tokenizer, template, "test-model".into())))
+}
+
+/// The app without a template, with `n` slots.
+fn app_with_slots(n: usize) -> axum::Router {
+    let texts: Vec<String> = ('a'..='z').map(String::from).chain(["<|end|>".to_string()]).collect();
+    let mut types = vec![1; 26];
+    types.push(3);
+    let tokenizer = Arc::new(
+        Tokenizer::from_parts(Vocab {
+            texts: texts.into_iter().chain((27..N_VOCAB).map(|i| format!("<|{i}|>"))).collect(),
+            types: types.into_iter().chain(std::iter::repeat_n(3, N_VOCAB - 27)).collect(),
+            pre: "gpt-2".into(),
+            eos: Some(26),
+            ..Vocab::default()
+        })
+        .unwrap(),
+    );
+    let engine = Engine::with_slots(tokenizer.clone(), Box::new(CountingSlots { n_past: vec![0; n] })).unwrap();
+    router(Arc::new(AppState::new(engine, tokenizer, None, "test-model".into())))
 }
 
 async fn send(app: &axum::Router, method: &str, path: &str, body: Option<Value>) -> (StatusCode, String) {
@@ -407,4 +490,36 @@ async fn forced_tool_calls_and_json_replies() {
     ] {
         assert_eq!(post_json(&app, "/v1/chat/completions", bad.clone()).await.0, StatusCode::BAD_REQUEST, "{bad}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slots_serve_requests_side_by_side() {
+    let app = app_with_slots(2);
+    let (status, body) = send(&app, "GET", "/props", None).await;
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!((body["total_slots"].as_u64(), body["default_generation_settings"]["n_ctx"].as_u64()), (Some(2), Some(N_CTX as u64)));
+
+    // Several at once, each continuing its own prompt.
+    let requests = ["a", "m", "q", "f"].map(|p| {
+        let app = app.clone();
+        tokio::spawn(async move {
+            let (status, body) = post_json(&app, "/v1/completions", json!({ "prompt": p, "max_tokens": 5, "temperature": 0 })).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            (p, body["choices"][0]["text"].as_str().unwrap().to_string())
+        })
+    });
+    for r in requests {
+        let (prompt, text) = r.await.unwrap();
+        let next = |c: char, n: u8| (c as u8 + n) as char;
+        let start = prompt.chars().next().unwrap();
+        let want: String = (1..=5).map(|n| next(start, n)).collect();
+        assert_eq!(text, want, "after {prompt:?}");
+    }
+
+    // A slot can be asked for; it is reported in the timings.
+    let (status, body) = post_json(&app, "/v1/completions", json!({ "prompt": "c", "max_tokens": 2, "temperature": 0, "id_slot": 1, "cache_prompt": true })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["choices"][0]["text"], "de");
+    assert_eq!(body["timings"]["id_slot"], 1);
 }

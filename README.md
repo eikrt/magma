@@ -15,6 +15,8 @@ line tool (`magma`) and an OpenAI-compatible server (`magma-server`).
   step. Faster when the output repeats the context; the output stays the same.
 - Planned parallel decoding: the model outlines its answer and then writes the parts side
   by side. Far fewer steps for long answers, but it changes the output.
+- Slots: the server generates several requests at once, evaluating a token of each in one
+  step, for nearly the speed of one request each.
 
 ## Supported models
 
@@ -78,6 +80,7 @@ think before exposing it.
 | `POST /v1/chat/completions` | Chat, with streaming, tools and reasoning. |
 | `POST /v1/completions`      | Plain text completion.                   |
 | `GET /v1/models`            | The loaded model.                        |
+| `GET /props`                | As llama.cpp's: `total_slots` and `default_generation_settings.n_ctx` (per slot). |
 | `GET /health`               | Liveness check.                          |
 
 ```sh
@@ -94,15 +97,28 @@ Besides the usual OpenAI fields (`max_tokens`, `temperature`, `top_p`, `seed`, `
 |------------------------|----------------------------------------------------------------|
 | `top_k`, `min_p`, `repeat_penalty` | Further sampling settings.                         |
 | `draft`                | Speculative decoding: the most tokens to guess ahead (0 is off). |
-| `parallel`             | Planned parallel decoding on or off. Not used with tools, a response format or reasoning. |
+| `parallel`             | Planned parallel decoding on or off. Not used with tools or a response format; a model that reasons does so first, and the answer after its reasoning is planned. |
+| `id_slot`              | The slot to serve the request in (llama.cpp's), so that it finds its cache there. `cache_prompt` is accepted and ignored. |
 | `enable_thinking`      | Turn reasoning on or off without naming a level.               |
 | `chat_template_kwargs` | Further variables for the chat template.                       |
 
 Reasoning is returned as `reasoning_content`. The prompt of the previous request stays in
-the KV cache, and `usage.prompt_tokens_details.cached_tokens` reports how much was reused.
+the KV cache of its slot, and `usage.prompt_tokens_details.cached_tokens` reports how much
+was reused. Responses carry llama.cpp's `timings`, with `id_slot` when there are several
+slots, and for a planned answer `parallel_parts`, `parallel_n`, `parallel_ms` and
+`parallel_per_second`: the speed of writing the parts alone, without the outline.
 
-Other options: `--ctx`, `--backend`, `--model-id` (the name the API reports), `--config`
-and `--log-prompts` (print every rendered chat prompt to stderr).
+`--slots N` (Vulkan) serves N requests at the same time, each in a slot with a KV cache of
+`--ctx` positions of its own. The slots that are generating share every step: the weights
+are read once per step, so on a GPU where a step of four tokens costs about twice as much
+as one of a single token, four busy slots give about twice the throughput. A request goes
+to the slot it names, else to the free slot whose cache shares the longest beginning with
+its prompt. A slot that reads a long prompt shares steps with the others too, in parts
+that fill the room they leave. `$MAGMA_BATCH_WAIT_MS` (default 3) is how long a step waits
+for the other busy slots' tokens.
+
+Other options: `--ctx` (per slot), `--backend`, `--model-id` (the name the API reports),
+`--config` and `--log-prompts` (print every rendered chat prompt to stderr).
 
 ## Configuration
 
@@ -134,9 +150,17 @@ Command line flags and request fields override the file.
 
 The parts are written without seeing each other's text, only the outline, so the answer
 reads like a document in sections. It is meant for prompts that call for a long answer. It
-applies to models without recurrent layers and to requests without a grammar or tools;
-everything else, and answers that the model outlines in a single line, are generated as
-usual.
+applies to requests without a grammar or tools; everything else, and answers that the
+model outlines in a single line, are generated as usual. A model that reasons first does
+so as usual, and the answer after its reasoning is planned.
+
+A step costs about the same for any number of tokens up to the next multiple of four on the
+Vulkan backend, so as many parts are written at a time as fill whole groups of four, the
+first ones first; the others wait. The answer is passed on in order as it is written: a
+part follows as soon as the part before it has ended and the place where they meet has been
+checked (see `repair`). The outline is written with guesses at its next tokens, checked
+along with each one, which changes only its speed. `MAGMA_PLAN_TRACE=1` prints the time of
+every phase, the steps by width, and why an answer was written without a plan.
 
 ## Layout
 

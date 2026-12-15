@@ -1,6 +1,7 @@
 #version 460
 // Attention scores: S[tok, head, p] = dot(Q[tok, head], K[p, head / group]) * scale for every
-// cached position p the token may attend to (p <= n_past + tok).
+// cached position p the token may attend to (p <= n_past + tok). The tokens are rows `t_off..`
+// of Q and S, and the positions are rows `kv_off..` of K: one sequence of several in a cache.
 // Heads are read four elements at a time: head_dim is a multiple of four.
 layout(local_size_x = 64) in;
 
@@ -18,9 +19,12 @@ layout(push_constant) uniform Params {
     float scale;
     // Branches (parents_at > 0): BRANCH holds the branch of every cached position, and from
     // `parents_at` on the parent of every token. A token sees the positions below `base`,
-    // and after them those of its own branch and of its parent (if that is not zero).
+    // and after them those of its own branch and of its parent (if that is not zero). BRANCH is
+// indexed by cache row (kv_off + p) and by token row (parents_at + t_off + tok).
     uint base;
     uint parents_at;
+    uint t_off;
+    uint kv_off;
 } pc;
 
 void main() {
@@ -30,18 +34,19 @@ void main() {
     if (p > pc.n_past + tok) {
         return;
     }
-    const uint out_at = (tok * pc.n_head + head) * pc.s_stride + p;
+    const uint row = pc.t_off + tok;
+    const uint out_at = (row * pc.n_head + head) * pc.s_stride + p;
     if (pc.parents_at > 0u && p >= pc.base) {
-        const uint owner = branch[p];
-        if (owner != branch[pc.n_past + tok] && owner != branch[pc.parents_at + tok]) {
+        const uint owner = branch[pc.kv_off + p];
+        if (owner != branch[pc.kv_off + pc.n_past + tok] && owner != branch[pc.parents_at + row]) {
             // Another branch's position: no weight after the softmax.
             s[out_at] = -1.0e30;
             return;
         }
     }
     const uint n4 = pc.head_dim / 4u;
-    const uint qb = (tok * pc.n_head + head) * n4;
-    const uint kb = (p * pc.n_head_kv + head / (pc.n_head / pc.n_head_kv)) * n4;
+    const uint qb = (row * pc.n_head + head) * n4;
+    const uint kb = ((pc.kv_off + p) * pc.n_head_kv + head / (pc.n_head / pc.n_head_kv)) * n4;
     vec4 acc = vec4(0.0);
     for (uint e = 0u; e < n4; e++) {
         acc += q[qb + e] * k[kb + e];

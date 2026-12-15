@@ -599,6 +599,8 @@ struct AttnScoresParams {
     scale: f32,
     base: u32,
     parents_at: u32,
+    t_off: u32,
+    kv_off: u32,
 }
 
 #[repr(C)]
@@ -607,6 +609,7 @@ struct AttnSoftmaxParams {
     n_head: u32,
     n_past: u32,
     s_stride: u32,
+    t_off: u32,
 }
 
 #[repr(C)]
@@ -617,6 +620,8 @@ struct AttnMixParams {
     head_dim: u32,
     n_past: u32,
     s_stride: u32,
+    t_off: u32,
+    kv_off: u32,
 }
 
 #[repr(C)]
@@ -721,6 +726,15 @@ pub struct DeltaHeads {
     pub dim: usize,
     pub n_k: usize,
     pub n_v: usize,
+}
+
+/// Where [`Kernels::attention_from`] finds its tokens and positions in their buffers.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Window {
+    /// The row of the first token in the queries, scores and output.
+    pub t_off: usize,
+    /// The row of the first position in the keys and values.
+    pub kv_off: usize,
 }
 
 /// Attention geometry.
@@ -970,7 +984,7 @@ impl Kernels {
         n_past: usize,
         n_tok: usize,
     ) {
-        self.attention_from(rec, q, k, v, scores, s_stride, out, heads, n_past, n_tok, None);
+        self.attention_from(rec, q, k, v, scores, s_stride, out, heads, n_past, n_tok, Window::default(), None);
     }
 
     /// [`Kernels::attention`] for the tokens of branches: `branches` is a buffer of
@@ -978,6 +992,11 @@ impl Kernels {
     /// branches part, then where the buffer holds the parent of every token. A token sees
     /// the positions before the branches part, and after them those of its own branch and
     /// of its parent.
+    ///
+    /// `window` places the tokens and positions in their buffers: the tokens are the rows
+    /// from `window.t_off` of `q`, `scores` and `out`, the positions those from
+    /// `window.kv_off` of `k` and `v` (and of the branch of every position), so that one
+    /// cache can hold several sequences side by side.
     #[allow(clippy::too_many_arguments)]
     pub fn attention_from(
         &self,
@@ -991,8 +1010,10 @@ impl Kernels {
         heads: Heads,
         n_past: usize,
         n_tok: usize,
+        window: Window,
         branches: Option<(&Buffer, usize, usize)>,
     ) {
+        let Window { t_off, kv_off } = window;
         let Heads {
             n_head,
             n_head_kv,
@@ -1007,11 +1028,12 @@ impl Kernels {
             Self::ATTN_DIMS_PER_GROUP
         );
         assert!(s_stride >= n_pos, "score stride smaller than the visible positions");
-        assert!(elems(q) >= n_tok * n_head * head_dim, "query buffer too small");
-        assert!(elems(out) >= n_tok * n_head * head_dim, "attention output buffer too small");
-        assert!(elems(k) >= n_pos * n_head_kv * head_dim, "key cache too small");
-        assert!(elems(v) >= n_pos * n_head_kv * head_dim, "value cache too small");
-        assert!(elems(scores) >= n_tok * n_head * s_stride, "score buffer too small");
+        let (rows, cached) = (t_off + n_tok, kv_off + n_pos);
+        assert!(elems(q) >= rows * n_head * head_dim, "query buffer too small");
+        assert!(elems(out) >= rows * n_head * head_dim, "attention output buffer too small");
+        assert!(elems(k) >= cached * n_head_kv * head_dim, "key cache too small");
+        assert!(elems(v) >= cached * n_head_kv * head_dim, "value cache too small");
+        assert!(elems(scores) >= rows * n_head * s_stride, "score buffer too small");
 
         let params = AttnScoresParams {
             n_head: n_head as u32,
@@ -1022,6 +1044,8 @@ impl Kernels {
             scale: 1.0 / (head_dim as f32).sqrt(),
             base: branches.map_or(0, |(_, base, _)| base as u32),
             parents_at: branches.map_or(0, |(_, _, at)| at as u32),
+            t_off: t_off as u32,
+            kv_off: kv_off as u32,
         };
         assert!(branches.is_none_or(|(_, _, at)| at > 0), "parents at the start of the buffer");
         rec.dispatch(
@@ -1035,6 +1059,7 @@ impl Kernels {
             n_head: n_head as u32,
             n_past: n_past as u32,
             s_stride: s_stride as u32,
+            t_off: t_off as u32,
         };
         rec.dispatch(&self.attn_softmax, &[scores], &params, [n_head as u32, n_tok as u32, 1]);
         let params = AttnMixParams {
@@ -1043,6 +1068,8 @@ impl Kernels {
             head_dim: head_dim as u32,
             n_past: n_past as u32,
             s_stride: s_stride as u32,
+            t_off: t_off as u32,
+            kv_off: kv_off as u32,
         };
         rec.dispatch(
             &self.attn_mix,

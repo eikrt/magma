@@ -1,4 +1,5 @@
-//! Execution backends. A backend owns the KV cache for one sequence and evaluates tokens.
+//! Execution backends. A backend owns the KV cache for one sequence and evaluates tokens;
+//! a [`MultiBackend`] owns several.
 
 pub mod cpu;
 pub mod vk;
@@ -38,6 +39,12 @@ pub trait Backend: Send {
 
     /// Largest number of tokens worth passing to one `eval` call.
     fn max_batch(&self) -> usize;
+
+    /// Calls are cheapest per token for multiples of this many tokens: one of a few more
+    /// costs as much as one of the next multiple.
+    fn token_group(&self) -> usize {
+        1
+    }
 
     /// [`Backend::eval`], returning the logits after every token instead of only the last.
     fn eval_each(&mut self, tokens: &[TokenId]) -> Result<Vec<Vec<f32>>> {
@@ -85,6 +92,51 @@ pub trait Backend: Send {
         let _ = branches;
     }
 
+    fn name(&self) -> &'static str;
+}
+
+/// What one sequence ("slot") of a [`MultiBackend`] evaluates in a step: as
+/// [`Backend::eval_each`] with logits after the last `n_out` tokens, or with `branches`
+/// (their base and the tokens, whose ids `tokens` repeats) as [`Backend::eval_branches`].
+#[derive(Debug, Clone, Copy)]
+pub struct Work<'a> {
+    pub slot: usize,
+    pub tokens: &'a [TokenId],
+    pub n_out: usize,
+    pub branches: Option<(usize, &'a [BranchToken])>,
+}
+
+/// A backend that keeps several sequences ("slots"), each with a cache of its own, and
+/// evaluates tokens of several of them in one step. The weights are read once per step
+/// whatever the number of sequences, so a step for several costs little more than one for
+/// a single sequence, the way a step of planned parallel decoding does (see
+/// [`crate::batch`], which serves each slot as a [`Backend`]).
+pub trait MultiBackend: Send {
+    fn n_slots(&self) -> usize;
+    /// The positions of one slot.
+    fn n_ctx(&self) -> usize;
+    /// The most tokens of one step, all slots together.
+    fn max_batch(&self) -> usize;
+    /// The most rows of logits of one step, all slots together.
+    fn max_rows(&self) -> usize;
+    /// As [`Backend::token_group`].
+    fn token_group(&self) -> usize {
+        1
+    }
+    /// As in [`Backend`], for one slot.
+    fn max_draft(&self) -> usize;
+    fn max_branches(&self) -> usize;
+    fn keeps_checkpoints(&self) -> bool;
+    fn n_past(&self, slot: usize) -> usize;
+    fn truncate(&mut self, slot: usize, n: usize);
+    fn checkpoint(&mut self, slot: usize);
+    fn forget_branches(&mut self, slot: usize, branches: &[u32]);
+    /// Fails if `work` could not be evaluated as it is, alone or in a step with others;
+    /// [`MultiBackend::step`] then fails as a whole.
+    fn check(&self, work: &Work<'_>) -> Result<()>;
+    /// Evaluate the work of several slots, at most one item per slot, in one step; returns
+    /// the rows of logits of each item.
+    fn step(&mut self, work: &[Work<'_>]) -> Result<Vec<Vec<Vec<f32>>>>;
     fn name(&self) -> &'static str;
 }
 

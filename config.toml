@@ -34,13 +34,15 @@ max_draft = 7
 # Unlike speculative decoding it changes the output: the parts are written without seeing
 # each other's text, only the outline, and the answer reads like a document in sections. It
 # is meant for prompts that call for a long answer: a model may well outline, and so pad, an
-# answer that would have been a sentence. It applies to models without recurrent layers and
-# to requests without a grammar or tools; everything else, and answers that the model
-# outlines in a single line, are generated as usual.
+# answer that would have been a sentence. It applies to requests without a grammar or tools;
+# everything else, and answers that the model outlines in a single line, are generated as
+# usual. A model that reasons first does so as usual, and the answer after it is planned.
 # Overridden by `--parallel N` on the command line (the most parts; 0 turns it off) and by
 # a `parallel` field (true or false) in a server request.
 enabled = true 
-# The most parts written side by side. Backends use at most 16.
+# The most parts written side by side. Backends use at most 16. On the Vulkan backend a
+# step costs about the same for any number of tokens up to the next multiple of four, so
+# parts are written in whole groups of four, the others waiting their turn.
 max_chunks = 8
 # The most tokens of one part. A part that reaches it is cut, and with `repair` brought to
 # the end of its sentence.

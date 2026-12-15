@@ -533,6 +533,77 @@ fn verify(path: &PathBuf, prompt: &str, steps: usize, tolerance: f32) -> Result<
         println!("  branches: not checked (not supported for this model, or the prompt is too short)");
     }
 
+    // 5. Slots: sequences side by side in one backend, at different lengths and with
+    //    different numbers of tokens per step, must each give the logits they give alone.
+    if tokens.len() >= 8 {
+        use magma::backend::{MultiBackend, Work};
+        let n_slots = 3;
+        let mut multi = VkBackend::with_slots(model.clone(), n_ctx, n_slots, &GpuOptions::from_env())?;
+        let seqs: Vec<&[u32]> = (0..n_slots).map(|s| &tokens[s..]).collect();
+        // Tokens fed per step: a prompt chunk first, then one or two at a time.
+        let first = [seqs[0].len() / 2, 1, 3];
+        let per_step = [1, 2, 1];
+        let mut fed = [0usize; 3];
+        // (slot, index of the token whose logits these are, logits)
+        let mut seen: Vec<(usize, usize, Vec<f32>)> = Vec::new();
+        for round in 0.. {
+            let mut items = Vec::new();
+            for s in 0..n_slots {
+                let want = if round == 0 { first[s] } else { per_step[s] };
+                let n = want.min(seqs[s].len() - fed[s]);
+                if n > 0 {
+                    items.push((s, fed[s], n));
+                }
+            }
+            if items.is_empty() {
+                break;
+            }
+            let work: Vec<Work<'_>> = items
+                .iter()
+                .map(|&(s, from, n)| Work {
+                    slot: s,
+                    tokens: &seqs[s][from..from + n],
+                    n_out: n.min(2),
+                    branches: None,
+                })
+                .collect();
+            let rows = multi.step(&work)?;
+            for (&(s, from, n), rows) in items.iter().zip(rows) {
+                let k = rows.len();
+                for (j, row) in rows.into_iter().enumerate() {
+                    seen.push((s, from + n - k + j, row));
+                }
+                fed[s] += n;
+            }
+            if round == 2 {
+                // Going back in one slot leaves the others alone.
+                MultiBackend::checkpoint(&mut multi, 1);
+                let at = MultiBackend::n_past(&multi, 1);
+                let more = Work {
+                    slot: 1,
+                    tokens: &seqs[0][..2],
+                    n_out: 1,
+                    branches: None,
+                };
+                multi.step(&[more])?;
+                MultiBackend::truncate(&mut multi, 1, at);
+                anyhow::ensure!(MultiBackend::n_past(&multi, 1) == at, "slot 1 did not return to position {at}");
+            }
+        }
+        for s in 0..n_slots {
+            cpu.truncate(0);
+            for (i, &t) in seqs[s].iter().enumerate() {
+                let alone = cpu.eval(&[t])?;
+                for (_, _, row) in seen.iter().filter(|(slot, at, _)| *slot == s && *at == i) {
+                    check(&format!("slot {s} position {i}"), &alone, row);
+                }
+            }
+        }
+        cpu.truncate(0);
+    } else {
+        println!("  slots: not checked (the prompt is too short)");
+    }
+
     let issues = gpu.gpu().validation_issues();
     println!("worst difference: {worst:.5} (tolerance {tolerance}), validation messages: {issues}");
     anyhow::ensure!(failures == 0, "{failures} comparison(s) failed");

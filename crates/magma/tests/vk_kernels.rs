@@ -8,7 +8,7 @@ use std::sync::Arc;
 use half::f16;
 use magma::backend::cpu::ops;
 use magma::backend::vk::{
-    Buffer, DeltaHeads, Gpu, GpuOptions, Heads, Kernels, Placement, Rows, Runner, Uploader, Weight, rope_table,
+    Buffer, DeltaHeads, Gpu, GpuOptions, Heads, Kernels, Placement, Rows, Runner, Uploader, Weight, Window, rope_table,
 };
 use magma::gguf::GgmlType;
 
@@ -351,7 +351,7 @@ fn attention_of_branches_matches_cpu() {
     ctx.runner
         .run(|rec| {
             let masked = Some((&branches, base, n_pos));
-            ctx.kernels.attention_from(rec, &qb, &kb, &vb, &scores, s_stride, &out, heads, n_past, n_tok, masked)
+            ctx.kernels.attention_from(rec, &qb, &kb, &vb, &scores, s_stride, &out, heads, n_past, n_tok, Window::default(), masked)
         })
         .unwrap();
     let got = ctx.download(&out, q.len());
@@ -364,6 +364,47 @@ fn attention_of_branches_matches_cpu() {
     assert_eq!(visible[3].len(), base + 10 + 1 + 1, "the child sees its parent's positions and its own");
     let want = ops::attention_over(&q, &k, &v, n_past, n_head, n_head_kv, head_dim, Some(&visible));
     assert_close(&got, &want, 2e-5, "attention of branches");
+    ctx.finish();
+}
+
+#[test]
+fn attention_in_a_window_sees_only_its_sequence() {
+    let Some(mut ctx) = Ctx::new() else { return };
+    let mut rng = Rng(23);
+    let (n_head, n_head_kv, head_dim) = (4, 2, 32);
+    let kv_dim = n_head_kv * head_dim;
+    // A cache of two sequences of 64 positions each; the second holds 20 cached positions
+    // and gets 3 new tokens, which are rows 5.. of a batch of 8.
+    let (capacity, n_past, n_tok, t_off) = (64, 20, 3, 5);
+    let kv_off = capacity;
+    let n_pos = n_past + n_tok;
+    let own_q = rng.vec(n_tok * n_head * head_dim);
+    let own_k = rng.vec(n_pos * kv_dim);
+    let own_v = rng.vec(n_pos * kv_dim);
+    // Everything outside the window is poison: it must never be read.
+    let poison = |n: usize| vec![f32::NAN; n];
+    let q = [poison(t_off * n_head * head_dim), own_q.clone(), poison(n_head * head_dim)].concat();
+    let k = [poison(kv_off * kv_dim), own_k.clone(), poison((capacity - n_pos) * kv_dim)].concat();
+    let v = [poison(kv_off * kv_dim), own_v.clone(), poison((capacity - n_pos) * kv_dim)].concat();
+    let rows = t_off + n_tok + 1;
+    let s_stride = capacity;
+    let (qb, kb, vb) = (ctx.upload(&q), ctx.upload(&k), ctx.upload(&v));
+    let scores = ctx.upload(&poison(rows * n_head * s_stride));
+    let out = ctx.upload(&vec![7.0; rows * n_head * head_dim]);
+    let heads = Heads {
+        n_head,
+        n_head_kv,
+        head_dim,
+    };
+    let window = Window { t_off, kv_off };
+    ctx.runner
+        .run(|rec| ctx.kernels.attention_from(rec, &qb, &kb, &vb, &scores, s_stride, &out, heads, n_past, n_tok, window, None))
+        .unwrap();
+    let got = ctx.download(&out, rows * n_head * head_dim);
+    let width = n_head * head_dim;
+    let want = ops::attention(&own_q, &own_k, &own_v, n_past, n_head, n_head_kv, head_dim);
+    assert_close(&got[t_off * width..(t_off + n_tok) * width], &want, 2e-5, "attention in a window");
+    assert!(got[..t_off * width].iter().chain(&got[(t_off + n_tok) * width..]).all(|&x| x == 7.0), "rows of other tokens were written");
     ctx.finish();
 }
 

@@ -35,6 +35,9 @@ pub struct GenerateParams {
     /// (the backend cannot do it, there is a constraint, the answer is short), generation
     /// proceeds as without it. `draft` has no effect on a planned answer.
     pub parallel: Option<ParallelParams>,
+    /// With `parallel`: write the output up to the end of this text (the end of the model's
+    /// reasoning) as usual, and plan only what follows it.
+    pub plan_after: Option<String>,
 }
 
 impl Default for GenerateParams {
@@ -47,6 +50,7 @@ impl Default for GenerateParams {
             constraint: None,
             draft: 0,
             parallel: None,
+            plan_after: None,
         }
     }
 }
@@ -87,6 +91,11 @@ pub struct GenerateOutput {
     /// The length in words that the model expected its answer to have, if it was asked
     /// (see [`ParallelParams::adaptive`]) and said so.
     pub estimated_words: Option<usize>,
+    /// Planned parallel decoding: the tokens of the parts, and the time spent writing them
+    /// side by side (the outline, the joining of the parts and the time to the first part
+    /// not counted).
+    pub parallel_tokens: usize,
+    pub parallel_time: Duration,
 }
 
 pub struct Session {
@@ -207,6 +216,78 @@ impl Session {
         }
     }
 
+    /// Generate as usual up to `marker` (the end of the model's reasoning), and then the
+    /// rest with a plan (see [`crate::plan`]), or as usual where a plan does not apply.
+    fn generate_then_plan(
+        &mut self,
+        tokenizer: &Tokenizer,
+        prompt: &[TokenId],
+        params: &GenerateParams,
+        parallel: &ParallelParams,
+        marker: &str,
+        on_text: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<GenerateOutput> {
+        let start = Instant::now();
+        let mut first = params.clone();
+        first.parallel = None;
+        first.plan_after = None;
+        first.stop.push(marker.to_string());
+        let before = self.generate(tokenizer, prompt, &first, &mut *on_text)?;
+        // Whether the marker ended it, and not one of the request's own stop strings: the
+        // marker is among the last tokens, which a stop string leaves out of the text.
+        let tail = &before.tokens[before.tokens.len().saturating_sub(16)..];
+        let tail: Vec<u8> = tail.iter().flat_map(|&t| tokenizer.piece(t).to_vec()).collect();
+        let reached = before.stop_reason == StopReason::StopString
+            && String::from_utf8_lossy(&tail).contains(marker)
+            && !params.stop.iter().any(|s| !s.is_empty() && String::from_utf8_lossy(&tail).contains(s.as_str()));
+        if !reached {
+            return Ok(before);
+        }
+        if !on_text(marker) {
+            return Ok(GenerateOutput {
+                stop_reason: StopReason::Cancelled,
+                ..before
+            });
+        }
+        // The answer follows the marker after a blank line, as chat templates write it.
+        let mut next = [prompt, &before.tokens].concat();
+        next.extend(tokenizer.encode("\n\n", false, false));
+        let mut rest = params.clone();
+        rest.plan_after = None;
+        rest.max_tokens = params.max_tokens.saturating_sub(before.tokens.len());
+        let after = if rest.max_tokens == 0 {
+            None
+        } else {
+            match self.generate_planned(tokenizer, &next, &rest, parallel, &mut *on_text)? {
+                Some(out) => Some(out),
+                None => {
+                    rest.parallel = None;
+                    Some(self.generate(tokenizer, &next, &rest, &mut *on_text)?)
+                }
+            }
+        };
+        let Some(after) = after else {
+            return Ok(GenerateOutput {
+                text: before.text + marker,
+                stop_reason: StopReason::MaxTokens,
+                ..before
+            });
+        };
+        let prompt_time = before.prompt_time;
+        Ok(GenerateOutput {
+            text: format!("{}{marker}{}", before.text, after.text),
+            tokens: [before.tokens, after.tokens].concat(),
+            stop_reason: after.stop_reason,
+            prompt_tokens: prompt.len(),
+            cached_tokens: before.cached_tokens,
+            prompt_time,
+            generate_time: start.elapsed().saturating_sub(prompt_time),
+            drafted: before.drafted + after.drafted,
+            draft_kept: before.draft_kept + after.draft_kept,
+            ..after
+        })
+    }
+
     /// Evaluate `prompt` (reusing any cached prefix) and generate a continuation.
     ///
     /// `on_text` is called between prompt batches and after every generated token with the
@@ -219,7 +300,11 @@ impl Session {
         params: &GenerateParams,
         mut on_text: impl FnMut(&str) -> bool,
     ) -> Result<GenerateOutput> {
-        if let Some(parallel) = &params.parallel {
+        // A plan cannot follow a constraint, which has to see all of the output.
+        if let (Some(parallel), None) = (&params.parallel, &params.constraint) {
+            if let Some(marker) = params.plan_after.as_deref().filter(|m| !m.is_empty()) {
+                return self.generate_then_plan(tokenizer, prompt, params, parallel, marker, &mut on_text);
+            }
             if let Some(out) = self.generate_planned(tokenizer, prompt, params, parallel, &mut on_text)? {
                 return Ok(out);
             }
@@ -242,6 +327,8 @@ impl Session {
                 plan_tokens: 0,
                 seams_repaired: 0,
                 estimated_words: None,
+                parallel_tokens: 0,
+                parallel_time: Duration::ZERO,
             });
         };
         let gen_start = Instant::now();
@@ -414,6 +501,8 @@ impl Session {
             plan_tokens: 0,
             seams_repaired: 0,
             estimated_words: None,
+            parallel_tokens: 0,
+            parallel_time: Duration::ZERO,
         })
     }
 }

@@ -9,6 +9,7 @@ layout(push_constant) uniform Params {
     uint n_head;
     uint n_past;
     uint s_stride;
+    uint t_off; // row of S of token 0
 } pc;
 
 shared float red[64];
@@ -19,7 +20,7 @@ void main() {
     const uint head = gl_WorkGroupID.x;
     const uint tok = gl_WorkGroupID.y;
     const uint n_vis = pc.n_past + tok + 1u;
-    const uint sb = (tok * pc.n_head + head) * pc.s_stride;
+    const uint sb = ((pc.t_off + tok) * pc.n_head + head) * pc.s_stride;
 
     float m = -3.0e38;
     for (uint p = i; p < n_vis; p += 64u) {

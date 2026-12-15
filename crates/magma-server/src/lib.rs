@@ -1,8 +1,9 @@
 //! OpenAI-compatible HTTP API on top of a magma session.
 //!
 //! Endpoints: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`,
-//! `POST /v1/completions`. One model, one request generating at a time; further requests
-//! queue. Consecutive requests reuse the KV cache for their common token prefix.
+//! `POST /v1/completions`, and llama.cpp's `GET /props`. One model, with one or more slots
+//! that generate at the same time (see [`engine`]); further requests queue. A request
+//! reuses the KV cache of its slot for the beginning its prompt shares with the last one.
 
 pub mod api;
 pub mod engine;
@@ -100,6 +101,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/v1/models", get(models))
+        .route("/props", get(props))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
         .fallback(not_found)
@@ -116,8 +118,18 @@ async fn not_found() -> ApiError {
         status: 404,
         kind: "invalid_request_error",
         code: Some("not_found"),
-        message: "unknown endpoint; available: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions".into(),
+        message: "unknown endpoint; available: GET /health, GET /props, GET /v1/models, POST /v1/chat/completions, POST /v1/completions".into(),
     }
+}
+
+/// What llama.cpp's server reports here and clients read: the slots, and the context of
+/// one of them.
+async fn props(State(state): State<Arc<AppState>>) -> axum::Json<Value> {
+    axum::Json(json!({
+        "model_alias": state.model_id,
+        "total_slots": state.engine.n_slots(),
+        "default_generation_settings": { "n_ctx": state.engine.n_ctx() },
+    }))
 }
 
 async fn models(State(state): State<Arc<AppState>>) -> axum::Json<Value> {
@@ -293,9 +305,12 @@ async fn respond(
     if let (None, None, Some(limit)) = (options.max_tokens, options.max_completion_tokens, state.max_tokens) {
         params.max_tokens = params.max_tokens.min(limit);
     }
-    // A plan replaces the model's own reasoning, so it is not made where that was asked for.
-    if options.parallel.unwrap_or(state.parallel) && plan.reasoning != Some(true) {
+    // A model that reasons first does so as usual; the plan is made for the answer after it.
+    if options.parallel.unwrap_or(state.parallel) {
         params.parallel = Some(state.parallel_params.clone());
+        if plan.reasoning == Some(true) {
+            params.plan_after = Some(reasoning::CLOSE.to_string());
+        }
     }
     let mut reply = Reply {
         think: plan.reasoning.map(ThinkStream::new),
@@ -341,7 +356,9 @@ async fn respond(
         created,
         model: state.model_id.clone(),
     };
-    let mut events = state.engine.submit(prompt, params)?;
+    let slot = options.id_slot.and_then(|s| usize::try_from(s).ok());
+    let mut events = state.engine.submit(prompt, params, slot)?;
+    let several = state.engine.n_slots() > 1;
 
     if options.stream {
         let include_usage = options.include_usage();
@@ -375,6 +392,10 @@ async fn respond(
                         cached_tokens,
                         prompt_time,
                         generate_time,
+                        slot,
+                        parts,
+                        parallel_tokens,
+                        parallel_time,
                     } => {
                         let (reasoning, rest, calls) = reply.finish();
                         let mut finish = finish_reason(reason);
@@ -390,7 +411,9 @@ async fn respond(
                             sent = send(meta.tool_calls_chunk(&calls)).await;
                         }
                         let usage = Usage::new(prompt_tokens, completion_tokens, cached_tokens);
-                        let timings = Timings::new(usage, prompt_time, generate_time);
+                        let timings = Timings::new(usage, prompt_time, generate_time)
+                            .slot(several.then_some(slot))
+                            .parallel(parts, parallel_tokens, parallel_time);
                         if sent.is_ok() {
                             sent = send(timings.attach(meta.finish_chunk(finish))).await;
                         }
@@ -428,13 +451,19 @@ async fn respond(
                 cached_tokens,
                 prompt_time,
                 generate_time,
+                slot,
+                parts,
+                parallel_tokens,
+                parallel_time,
             } => {
                 let (reasoning, rest, calls) = reply.finish();
                 thoughts.push_str(&reasoning);
                 text.push_str(&rest);
                 let finish = if calls.is_empty() { finish_reason(reason) } else { "tool_calls" };
                 let usage = Usage::new(prompt_tokens, completion_tokens, cached_tokens);
-                let timings = Timings::new(usage, prompt_time, generate_time);
+                let timings = Timings::new(usage, prompt_time, generate_time)
+                    .slot(several.then_some(slot))
+                    .parallel(parts, parallel_tokens, parallel_time);
                 return Ok(axum::Json(timings.attach(meta.full(&text, &thoughts, &calls, finish, usage))).into_response());
             }
             Event::Failed(error) => return Err(error),
