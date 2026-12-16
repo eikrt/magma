@@ -1,0 +1,17 @@
+#version 460
+// y += x for `n` elements.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer Input { float x[]; };
+layout(set = 0, binding = 1) buffer Output { float y[]; };
+
+layout(push_constant) uniform Params {
+    uint n;
+} pc;
+
+void main() {
+    const uint e = gl_GlobalInvocationID.x;
+    if (e < pc.n) {
+        y[e] += x[e];
+    }
+}

@@ -1,8 +1,8 @@
 #version 460
 // Depthwise causal convolution over time, optionally followed by SiLU:
-//   y[t][c] = sum_k w[k + c * kernel] * input[t - (kernel - 1 - k)][c]
-// Inputs before the first token come from HISTORY, which holds the `kernel - 1` inputs
-// that preceded it, oldest first, from element `h_off`.
+//   y[t][c] = sum_k w[k + c * kernel] * input[t - (kernel - 1 - k) * dilation][c]
+// Inputs before the first token come from HISTORY, which holds the `(kernel - 1) * dilation`
+// inputs that preceded it, oldest first, from element `h_off`.
 layout(local_size_x = 64) in;
 
 layout(set = 0, binding = 0) readonly buffer History { float hist[]; };
@@ -19,6 +19,7 @@ layout(push_constant) uniform Params {
     uint y_off;
     uint y_stride;
     uint silu;
+    uint dilation;
 } pc;
 
 void main() {
@@ -27,11 +28,11 @@ void main() {
         return;
     }
     const uint tok = gl_GlobalInvocationID.y;
-    const uint past = pc.kernel - 1u;
+    const uint past = (pc.kernel - 1u) * pc.dilation;
     float sum = 0.0;
     for (uint k = 0u; k < pc.kernel; k++) {
         // Position in [history | new inputs].
-        const uint at = tok + k;
+        const uint at = tok + k * pc.dilation;
         const float v = at < past
             ? hist[pc.h_off + at * pc.channels + c]
             : x[pc.x_off + (at - past) * pc.x_stride + c];

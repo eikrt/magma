@@ -1,0 +1,25 @@
+#version 460
+// The mean key of each of some consecutive blocks of `members` positions.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer Keys { float keys[]; };  // [position][dim]
+layout(set = 0, binding = 1) writeonly buffer Output { float y[]; }; // [block][dim]
+
+layout(push_constant) uniform Params {
+    uint dim;
+    uint members;
+    uint first; // row of the first member of block 0
+} pc;
+
+void main() {
+    const uint e = gl_GlobalInvocationID.x;
+    const uint b = gl_GlobalInvocationID.y;
+    if (e >= pc.dim) {
+        return;
+    }
+    float sum = 0.0;
+    for (uint m = 0u; m < pc.members; m++) {
+        sum += keys[(pc.first + b * pc.members + m) * pc.dim + e];
+    }
+    y[b * pc.dim + e] = sum / float(pc.members);
+}

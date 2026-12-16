@@ -6,10 +6,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Of these, the kernels for the IQ4 types need the code book as a constant.
+#[allow(dead_code)]
+mod grids {
+    include!("src/quant/grids.rs");
+}
+
 // Matmul workgroup shapes, tuned on an RX 6700 XT (RADV) with `magma bench`. They can be
 // overridden at build time for experiments, e.g. `MAGMA_TUNE_DECODE=2,1,8 cargo build`.
-// sets * rows * tokens must not exceed the workgroup sizes in `Kernels`
-// (src/backend/vk/kernel.rs), which must be multiples of `sets`.
+// sets * rows * tokens must not exceed the workgroup sizes `MATMUL_LOCAL*`
+// (src/backend/vk/device.rs), which must be multiples of `sets`.
 
 /// (rows, tokens, sets of rows) handled by one matmul workgroup when decoding a single token.
 const MATMUL_DECODE: (u32, u32, u32) = (2, 1, 4);
@@ -21,8 +27,11 @@ fn main() {
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     let shader_dir = Path::new("shaders");
     let glslc = env::var_os("GLSLC").unwrap_or_else(|| "glslc".into());
+    // On macOS the Metal backend does without it.
+    let optional = env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "macos");
 
     println!("cargo::rerun-if-changed=shaders");
+    println!("cargo::rerun-if-changed=src/quant/grids.rs");
     println!("cargo::rerun-if-env-changed=GLSLC");
 
     let mut names: Vec<String> = fs::read_dir(shader_dir)
@@ -34,7 +43,9 @@ fn main() {
         .collect();
     names.sort();
 
-    // Matmul kernels are built in two shapes (see shaders/include/matmul.glsl):
+    fs::write(out_dir.join("tables.glsl"), tables()).expect("write the code book");
+
+    // Matmul kernels are built in two shapes, the first also for stacks of experts (see shaders/include/matmul.glsl):
     // (name suffix, rows per workgroup, tokens per workgroup).
     println!("cargo::rerun-if-env-changed=MAGMA_TUNE_DECODE");
     println!("cargo::rerun-if-env-changed=MAGMA_TUNE_BATCH");
@@ -49,16 +60,14 @@ fn main() {
     };
     let decode = tune("MAGMA_TUNE_DECODE", MATMUL_DECODE);
     let batch = tune("MAGMA_TUNE_BATCH", MATMUL_BATCH);
-    let shapes = [("", decode), ("_batch", batch)];
+    let shapes = [("", decode, None), ("_batch", batch, None), ("_experts", decode, Some("-DEXPERTS"))];
     let mut jobs: Vec<(String, String, Vec<String>)> = Vec::new();
     for name in &names {
         if name.starts_with("matmul_") {
-            for (suffix, (rows, toks, sets)) in shapes {
-                jobs.push((
-                    name.clone(),
-                    format!("{name}{suffix}"),
-                    vec![format!("-DROWS={rows}"), format!("-DTOKS={toks}"), format!("-DSETS={sets}")],
-                ));
+            for (suffix, (rows, toks, sets), more) in shapes {
+                let mut defines = vec![format!("-DROWS={rows}"), format!("-DTOKS={toks}"), format!("-DSETS={sets}")];
+                defines.extend(more.map(str::to_string));
+                jobs.push((name.clone(), format!("{name}{suffix}"), defines));
             }
         } else {
             jobs.push((name.clone(), name.clone(), Vec::new()));
@@ -80,6 +89,8 @@ fn main() {
             .args(defines)
             .arg("-I")
             .arg(shader_dir)
+            .arg("-I")
+            .arg(&out_dir)
             .arg(&src)
             .arg("-o")
             .arg(&dst)
@@ -91,6 +102,8 @@ fn main() {
                 src.display(),
                 String::from_utf8_lossy(&out.stderr)
             ),
+            // Leaves the table empty, which the Vulkan backend reports when it is used.
+            Err(e) if optional && e.kind() == std::io::ErrorKind::NotFound && env::var_os("GLSLC").is_none() => break,
             Err(e) => panic!(
                 "could not run `{}` ({e}). Install shaderc, enter the dev shell with \
                  `nix develop`, or point the GLSLC environment variable at the compiler.",
@@ -105,4 +118,10 @@ fn main() {
     }
     table.push_str("];\n");
     fs::write(out_dir.join("shaders.rs"), table).expect("write shader table");
+}
+
+/// The code book of the IQ4 types as a GLSL constant.
+fn tables() -> String {
+    let values = grids::IQ4_VALUES.map(|v| format!("{v}.0"));
+    format!("const float IQ4_VALUES[16] = float[]({});\n", values.join(","))
 }

@@ -1,0 +1,15 @@
+#version 460
+// BF16 weights as stored in the file, taken 32 at a time: two to a word, each the upper half
+// of an f32.
+#define BLOCK_WORDS 16u
+#define BLOCK_ELEMS 32u
+#define UNITS 1u
+#include "include/matmul.glsl"
+#include "include/chunks.glsl"
+
+void load(uint b, uint c, out vec4 v[8]) {
+    for (uint k = 0u; k < 8u; k++) {
+        const uvec2 q = uvec2(w[b + 2u * k], w[b + 2u * k + 1u]);
+        v[k] = uintBitsToFloat(uvec4(q.x << 16, q.x & 0xFFFF0000u, q.y << 16, q.y & 0xFFFF0000u));
+    }
+}

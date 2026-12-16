@@ -1,12 +1,17 @@
 //! A model in parts against the same model as a whole.
 //!
-//! These tests need a Vulkan device and a model that fits its memory twice over, named by
-//! `$MAGMA_TEST_MODEL`. Without them they are skipped with a note.
+//! These tests need a GPU and a model that fits its memory twice over, named by
+//! `$MAGMA_TEST_MODEL`. Without them they are skipped with a note. They use Metal on macOS and
+//! Vulkan elsewhere.
 
 use std::sync::Arc;
 
 use magma::Model;
-use magma::backend::vk::{GpuOptions, Stage, VkBackend};
+use magma::backend::gpu::{GpuBackend, GpuOptions, Stage};
+#[cfg(target_os = "macos")]
+use magma::backend::metal::Gpu;
+#[cfg(not(target_os = "macos"))]
+use magma::backend::vk::Gpu;
 use magma::backend::{Backend, FrontStage, MultiBackend};
 use magma::rpc::{PipelineBackend, RpcOptions, Worker};
 
@@ -27,7 +32,7 @@ fn worker(cache: std::path::PathBuf) -> String {
     std::thread::spawn(move || {
         let loader = |model, n_ctx, n_slots, layers| -> magma::Result<Box<dyn FrontStage>> {
             let stage = Stage { layers, head: false };
-            Ok(Box::new(VkBackend::with_stage(model, n_ctx, n_slots, stage, &GpuOptions::default())?))
+            Ok(Box::new(GpuBackend::<Gpu>::with_stage(model, n_ctx, n_slots, stage, &GpuOptions::default())?))
         };
         Worker::new("test".into(), 1 << 30, cache, Box::new(loader)).serve(&listener)
     });
@@ -42,7 +47,7 @@ fn a_pipeline_gives_exactly_the_logits_of_the_whole_model() {
     let tokens = model.tokenizer.encode(&"The history of computing is a story of abstraction. ".repeat(12), true, true);
     assert!(tokens.len() > 110);
 
-    let mut whole = VkBackend::new(model.clone(), N_CTX, &options).unwrap();
+    let mut whole = GpuBackend::<Gpu>::new(model.clone(), N_CTX, &options).unwrap();
     let mut expected = Vec::new();
     for chunk in tokens[..100].chunks(Backend::max_batch(&whole)) {
         expected = whole.eval(chunk).unwrap();
@@ -57,7 +62,7 @@ fn a_pipeline_gives_exactly_the_logits_of_the_whole_model() {
     for (workers, split) in [(&addresses[..1], vec![n / 2]), (&addresses[..1], vec![n]), (&addresses[..], vec![1, n / 2])] {
         let what = format!("{split:?} of {n} layers");
         let rpc = RpcOptions { workers: workers.to_vec(), split: Some(split) };
-        let mut p = PipelineBackend::connect(model.clone(), N_CTX, 1, &rpc, &options, &|_| {}).unwrap();
+        let mut p = PipelineBackend::connect::<Gpu>(model.clone(), N_CTX, 1, &rpc, &options, &|_| {}).unwrap();
         // All at once: the steps overlap.
         assert!(p.eval(&tokens[..100]).unwrap() == expected, "{what}: prompt");
         Backend::checkpoint(&mut p);

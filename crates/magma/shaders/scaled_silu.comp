@@ -1,0 +1,22 @@
+#version 460
+// y = silu(x * scale) for rows of `n` elements.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer Input { float x[]; };
+layout(set = 0, binding = 1) writeonly buffer Output { float y[]; }; // [tok][n]
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint x_off;
+    uint x_stride;
+    float scale;
+} pc;
+
+void main() {
+    const uint e = gl_GlobalInvocationID.x;
+    const uint tok = gl_GlobalInvocationID.y;
+    if (e < pc.n) {
+        const float v = x[pc.x_off + tok * pc.x_stride + e] * pc.scale;
+        y[tok * pc.n + e] = v / (1.0 + exp(-v));
+    }
+}

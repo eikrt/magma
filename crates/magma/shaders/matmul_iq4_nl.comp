@@ -1,0 +1,21 @@
+#version 460
+// IQ4_NL weights, repacked per 32-element block as 5 words: [0] d (f32)  [1..5) 4-bit codes
+// as in Q4_0, which name a value of a table.
+#define BLOCK_WORDS 5u
+#define BLOCK_ELEMS 32u
+#define UNITS 1u
+#include "include/matmul.glsl"
+#include "include/chunks.glsl"
+#include "include/kquant.glsl"
+#include "tables.glsl"
+
+void load(uint b, uint c, out vec4 v[8]) {
+    const float d = uintBitsToFloat(w[b]);
+    for (uint k = 0u; k < 4u; k++) {
+        const uint q = w[b + 1u + k];
+        const uvec4 lo = BYTES_FIELD(q, 0, 4);
+        const uvec4 hi = BYTES_FIELD(q, 4, 4);
+        v[k] = d * vec4(IQ4_VALUES[lo.x], IQ4_VALUES[lo.y], IQ4_VALUES[lo.z], IQ4_VALUES[lo.w]);
+        v[4u + k] = d * vec4(IQ4_VALUES[hi.x], IQ4_VALUES[hi.y], IQ4_VALUES[hi.z], IQ4_VALUES[hi.w]);
+    }
+}

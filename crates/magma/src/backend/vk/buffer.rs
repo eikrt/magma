@@ -6,16 +6,8 @@ use std::sync::Arc;
 use ash::vk;
 
 use super::device::{Gpu, vk_err};
+use crate::backend::gpu::{GpuBuffer, Placement};
 use crate::error::{Error, Result};
-
-/// Where a buffer's memory lives.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Placement {
-    /// Video memory; not accessible from the CPU.
-    Device,
-    /// CPU-accessible memory, kept mapped for the buffer's lifetime.
-    Host,
-}
 
 pub struct Buffer {
     gpu: Arc<Gpu>,
@@ -33,8 +25,7 @@ unsafe impl Send for Buffer {}
 unsafe impl Sync for Buffer {}
 
 impl Buffer {
-    /// Create a storage buffer of `size` bytes (rounded up to a multiple of four, minimum 4).
-    /// Every buffer can also be the source and destination of copies.
+    /// See [`Device::buffer`](crate::backend::gpu::Device::buffer).
     pub fn new(gpu: &Arc<Gpu>, size: u64, placement: Placement) -> Result<Self> {
         let size = size.max(4).next_multiple_of(4);
         if size > gpu.limits.max_storage_buffer_range as u64 {
@@ -118,16 +109,21 @@ impl Buffer {
         }
     }
 
-    pub fn size(&self) -> u64 {
-        self.size
-    }
-
     fn mapped(&self) -> NonNull<u8> {
         self.mapped.expect("buffer is host-visible")
     }
+}
 
-    /// Copy `data` into a host buffer at byte `offset`. Panics on device buffers or overflow.
-    pub fn write(&mut self, offset: usize, data: &[u8]) {
+impl GpuBuffer for Buffer {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn host_visible(&self) -> bool {
+        self.mapped.is_some()
+    }
+
+    fn write(&mut self, offset: usize, data: &[u8]) {
         assert!(offset + data.len() <= self.size as usize, "write past the end of the buffer");
         // SAFETY: the range was bounds-checked against the mapping, `data` cannot overlap
         // driver-owned memory, and `&mut self` excludes concurrent CPU access.
@@ -136,23 +132,12 @@ impl Buffer {
         }
     }
 
-    /// Copy bytes out of a host buffer at byte `offset`. Panics on device buffers or overflow.
-    pub fn read(&self, offset: usize, out: &mut [u8]) {
+    fn read(&self, offset: usize, out: &mut [u8]) {
         assert!(offset + out.len() <= self.size as usize, "read past the end of the buffer");
         // SAFETY: as in `write`; the GPU is idle whenever the backend reads results.
         unsafe {
             std::ptr::copy_nonoverlapping(self.mapped().as_ptr().add(offset), out.as_mut_ptr(), out.len());
         }
-    }
-
-    pub fn write_f32(&mut self, offset_elems: usize, data: &[f32]) {
-        self.write(offset_elems * 4, bytemuck::cast_slice(data));
-    }
-
-    pub fn read_f32(&self, offset_elems: usize, n: usize) -> Vec<f32> {
-        let mut out = vec![0f32; n];
-        self.read(offset_elems * 4, bytemuck::cast_slice_mut(&mut out));
-        out
     }
 }
 

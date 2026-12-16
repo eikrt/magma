@@ -1,7 +1,8 @@
 //! Model description derived from GGUF metadata: hyper-parameters and the tensors of each
 //! layer. Covers pre-norm decoder-only transformers with RMSNorm, rotary positions, grouped
-//! attention heads and a SiLU-gated feed-forward block (`phi3`, `llama`, `qwen2`, `qwen3`), and the Qwen 3.5 and Qwen 4 variations of it: gated
-//! attention, a recurrent mixer in most layers, several residual streams and expert blocks.
+//! attention heads and a SiLU-gated feed-forward block (`phi3`, `llama`, `qwen2`, `qwen3`) or
+//! one of many experts (`qwen3moe`), and the Qwen 3.5 and Qwen 4 variations of it: gated
+//! attention, a recurrent mixer in most layers and several residual streams.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -17,9 +18,14 @@ const ARCHITECTURES: &[(&str, RopeKind, Family)] = &[
     ("qwen2", RopeKind::Neox, Family::Plain),
     ("qwen3", RopeKind::Neox, Family::Plain),
     ("llama", RopeKind::Norm, Family::Plain),
+    ("qwen3moe", RopeKind::Neox, Family::Plain),
     ("qwen35", RopeKind::Neox, Family::Hybrid),
+    ("qwen35moe", RopeKind::Neox, Family::Hybrid),
     ("qwen4exp", RopeKind::Neox, Family::Hyper),
 ];
+
+/// Those whose feed-forward blocks may consist of experts.
+const EXPERT_ARCHITECTURES: &[&str] = &["qwen3moe", "qwen35moe", "qwen4exp"];
 
 /// How the blocks of an architecture are put together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,7 +36,7 @@ pub enum Family {
     /// (Qwen 3.5).
     Hybrid,
     /// As `Hybrid`, on several residual streams that learned mixers read from and write to
-    /// in place of the norms, with expert feed-forward blocks and n-gram embeddings (Qwen 4).
+    /// in place of the norms, with n-gram embeddings (Qwen 4).
     Hyper,
 }
 
@@ -196,6 +202,12 @@ impl ModelConfig {
     /// Width of the residual of one token over all streams.
     pub fn residual_dim(&self) -> usize {
         self.n_streams() * self.n_embd
+    }
+
+    /// Whether a backend can evaluate branches that share a prefix. The positions chosen for
+    /// one sequence of tokens, and the embeddings of its n-grams, are not kept per branch.
+    pub fn can_branch(&self) -> bool {
+        self.sparse.is_none() && self.ple.is_none()
     }
 
     /// Whether some layers carry state that cannot be rewound position by position.
@@ -414,6 +426,15 @@ fn pre_linears(pre: &Pre) -> Vec<&Linear> {
 }
 
 impl LayerTensors {
+    /// The matrices of this layer, and stacks of them.
+    pub fn tensors(&self) -> Vec<&TensorInfo> {
+        let mut v: Vec<_> = self.linears().into_iter().map(|l| &l.weight).collect();
+        if let Ffn::Moe(m) = &self.ffn {
+            v.extend([&m.gate, &m.up, &m.down]);
+        }
+        v
+    }
+
     fn linears(&self) -> Vec<&Linear> {
         let mut v = pre_linears(&self.attn_pre);
         if let Some(p) = &self.ple {
@@ -639,9 +660,10 @@ fn load_decoder(
     let n_ctx_train = nonzero("context_length")?;
     let norm_eps = gguf.f32(&key("attention.layer_norm_rms_epsilon"))?;
 
-    let moe = match (family, opt_usize("expert_count", 0)?) {
-        (_, 0) => None,
-        (Family::Hyper, n_expert) => {
+    let experts = EXPERT_ARCHITECTURES.contains(&arch);
+    let moe = match opt_usize("expert_count", 0)? {
+        0 => None,
+        n_expert if experts => {
             let n_ff = nonzero("expert_feed_forward_length")?;
             let n_used = nonzero("expert_used_count")?;
             if n_used > n_expert {
@@ -719,7 +741,7 @@ fn load_decoder(
     // through extra tensors.
     use Family::{Hybrid, Hyper, Plain};
     for (tensor, what, known_in) in [
-        ("blk.0.ffn_gate_inp.weight", "mixture-of-experts layers", &[Hyper][..]),
+        ("blk.0.ffn_gate_inp.weight", "mixture-of-experts layers", if experts { &[Plain, Hybrid, Hyper][..] } else { &[] }),
         ("blk.0.ssm_in.weight", "state-space layers", &[]),
         ("blk.0.ssm_conv1d.weight", "recurrent layers", &[Hybrid, Hyper]),
         ("blk.0.attn_norm.bias", "normalisation layers with a bias", &[]),

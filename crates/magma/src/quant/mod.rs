@@ -2,11 +2,13 @@
 //! against; block layouts follow `ggml-quants.c`.
 
 pub mod gpu;
+pub(crate) mod grids;
 
 use half::f16;
 
 use crate::error::{Error, Result};
 use crate::gguf::GgmlType;
+use grids::IQ4_VALUES;
 
 /// Elements per K-quant super-block.
 pub const QK_K: usize = 256;
@@ -168,9 +170,6 @@ fn q3_k(src: &[u8], dst: &mut [f32]) {
     }
 }
 
-/// The non-linear 4-bit code book shared by IQ4_NL and IQ4_XS.
-const IQ4_VALUES: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
-
 /// 16 packed bytes to 32 values: low nibbles first, then high nibbles.
 #[inline]
 fn iq4_half_block(qs: &[u8], scale: f32, y: &mut [f32]) {
@@ -187,17 +186,104 @@ fn iq4_nl(src: &[u8], dst: &mut [f32]) {
     }
 }
 
+/// The eight sub-block scales of an IQ4_XS block (already offset by -32): two high bits each
+/// in the first two bytes, four low bits each in the other four.
+pub(crate) fn iq4_xs_scales(packed: &[u8]) -> [i8; 8] {
+    let high = u16::from_le_bytes([packed[0], packed[1]]);
+    std::array::from_fn(|i| {
+        let low = (packed[2 + i / 2] >> (4 * (i % 2))) & 0xF;
+        (low | (((high >> (2 * i)) & 3) << 4) as u8) as i8 - 32
+    })
+}
+
 fn iq4_xs(src: &[u8], dst: &mut [f32]) {
     for (blk, y) in src.chunks_exact(136).zip(dst.chunks_exact_mut(QK_K)) {
         let d = f16_at(blk, 0);
-        let scales_h = u16::from_le_bytes([blk[2], blk[3]]);
-        let scales_l = &blk[4..8];
-        for (ib, (qs, y)) in blk[8..136].chunks_exact(16).zip(y.chunks_exact_mut(32)).enumerate() {
-            // 6-bit scale: four low bits from `scales_l`, two high bits from `scales_h`.
-            let low = (scales_l[ib / 2] >> (4 * (ib % 2))) & 0xF;
-            let high = ((scales_h >> (2 * ib)) & 3) as u8;
-            let ls = (low | (high << 4)) as i32;
-            iq4_half_block(qs, d * (ls - 32) as f32, y);
+        let scales = iq4_xs_scales(&blk[2..8]);
+        for ((qs, y), &s) in blk[8..136].chunks_exact(16).zip(y.chunks_exact_mut(32)).zip(&scales) {
+            iq4_half_block(qs, d * s as f32, y);
+        }
+    }
+}
+
+/// The eight signs (one bit each, set for negative) that IQ2_XXS, IQ2_XS and IQ3_XXS store
+/// in seven bits: the number of negative ones is even.
+#[inline]
+fn even_signs(bits: u32) -> u8 {
+    let bits = bits & 127;
+    (bits | ((bits.count_ones() & 1) << 7)) as u8
+}
+
+/// Eight values from an entry of an IQ2 grid.
+#[inline]
+fn iq2_eight(entry: u16, signs: u8, scale: f32, y: &mut [f32]) {
+    for (j, y) in y.iter_mut().enumerate() {
+        let v = scale * grids::IQ2_VALUES[(entry >> (2 * j)) as usize & 3] as f32;
+        *y = if signs & (1 << j) != 0 { -v } else { v };
+    }
+}
+
+// The IQ2 and IQ3 types decode 32 elements at a time, as four entries of eight.
+
+fn iq2_xxs(src: &[u8], dst: &mut [f32]) {
+    for (blk, y) in src.chunks_exact(66).zip(dst.chunks_exact_mut(QK_K)) {
+        let d = f16_at(blk, 0);
+        for (q, y) in blk[2..].chunks_exact(8).zip(y.chunks_exact_mut(32)) {
+            // Four grid indices, then four times seven signs and a 4-bit scale.
+            let rest = u32::from_le_bytes([q[4], q[5], q[6], q[7]]);
+            let scale = d * (0.5 + (rest >> 28) as f32) * 0.25;
+            for (l, y) in y.chunks_exact_mut(8).enumerate() {
+                iq2_eight(grids::IQ2_GRID_256[q[l] as usize], even_signs(rest >> (7 * l)), scale, y);
+            }
+        }
+    }
+}
+
+fn iq2_xs(src: &[u8], dst: &mut [f32]) {
+    for (blk, y) in src.chunks_exact(74).zip(dst.chunks_exact_mut(QK_K)) {
+        let d = f16_at(blk, 0);
+        for (g, (q, y)) in blk[2..66].chunks_exact(8).zip(y.chunks_exact_mut(32)).enumerate() {
+            for (l, y) in y.chunks_exact_mut(8).enumerate() {
+                // A 9-bit grid index and seven signs; a 4-bit scale for every 16 elements.
+                let code = u16::from_le_bytes([q[2 * l], q[2 * l + 1]]);
+                let scale = d * (0.5 + ((blk[66 + g] >> (4 * (l / 2))) & 0xF) as f32) * 0.25;
+                iq2_eight(grids::IQ2_GRID_512[code as usize & 511], even_signs(code as u32 >> 9), scale, y);
+            }
+        }
+    }
+}
+
+fn iq2_s(src: &[u8], dst: &mut [f32]) {
+    for (blk, y) in src.chunks_exact(82).zip(dst.chunks_exact_mut(QK_K)) {
+        let d = f16_at(blk, 0);
+        for (g, y) in y.chunks_exact_mut(32).enumerate() {
+            for (l, y) in y.chunks_exact_mut(8).enumerate() {
+                // Eight low bits of the grid index, two high ones elsewhere, all eight signs.
+                let high = (blk[66 + g] >> (2 * l)) as usize & 3;
+                let index = blk[2 + 4 * g + l] as usize | (high << 8);
+                let scale = d * (0.5 + ((blk[74 + g] >> (4 * (l / 2))) & 0xF) as f32) * 0.25;
+                iq2_eight(grids::IQ2_GRID_1024[index], blk[34 + 4 * g + l], scale, y);
+            }
+        }
+    }
+}
+
+fn iq3_xxs(src: &[u8], dst: &mut [f32]) {
+    for (blk, y) in src.chunks_exact(98).zip(dst.chunks_exact_mut(QK_K)) {
+        let d = f16_at(blk, 0);
+        for (g, y) in y.chunks_exact_mut(32).enumerate() {
+            let rest = &blk[66 + 4 * g..];
+            let rest = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
+            let scale = d * (0.5 + (rest >> 28) as f32) * 0.5;
+            for (l, y) in y.chunks_exact_mut(8).enumerate() {
+                let signs = even_signs(rest >> (7 * l));
+                for (j, y) in y.iter_mut().enumerate() {
+                    // Four elements for each grid index.
+                    let entry = grids::IQ3_GRID_256[blk[2 + 8 * g + 2 * l + j / 4] as usize];
+                    let v = scale * grids::IQ3_VALUES[(entry >> (3 * (j % 4))) as usize & 7] as f32;
+                    *y = if signs & (1 << j) != 0 { -v } else { v };
+                }
+            }
         }
     }
 }
@@ -216,6 +302,10 @@ pub fn is_supported(ty: GgmlType) -> bool {
             | GgmlType::Q4K
             | GgmlType::Q5K
             | GgmlType::Q6K
+            | GgmlType::IQ2XXS
+            | GgmlType::IQ2XS
+            | GgmlType::IQ2S
+            | GgmlType::IQ3XXS
             | GgmlType::IQ4NL
             | GgmlType::IQ4XS
     )
@@ -258,6 +348,10 @@ pub fn dequantize(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<()> {
         GgmlType::Q4K => q4_k(src, dst),
         GgmlType::Q5K => q5_k(src, dst),
         GgmlType::Q6K => q6_k(src, dst),
+        GgmlType::IQ2XXS => iq2_xxs(src, dst),
+        GgmlType::IQ2XS => iq2_xs(src, dst),
+        GgmlType::IQ2S => iq2_s(src, dst),
+        GgmlType::IQ3XXS => iq3_xxs(src, dst),
         GgmlType::IQ4NL => iq4_nl(src, dst),
         GgmlType::IQ4XS => iq4_xs(src, dst),
         _ => unreachable!("is_supported covers every decodable type"),
@@ -305,6 +399,57 @@ mod tests {
                 assert_eq!(out[ib * 32 + 16 + j], scale * IQ4_VALUES[j] as f32, "sub-block {ib} high {j}");
             }
         }
+    }
+
+    #[test]
+    fn iq2_and_iq3_blocks_decode() {
+        // The last group of 32 elements of a block and its second entry of eight, whose
+        // signs say that elements 0 and 1 are negative, or 0 and 7 (the eighth evens them).
+        let (g, l) = (7, 1);
+        let at = 32 * g + 8 * l;
+        let decode = |ty: GgmlType, block: &[u8]| {
+            let mut out = vec![0f32; 256];
+            dequantize(ty, block, &mut out).unwrap();
+            out[at..at + 8].to_vec()
+        };
+        let iq2 = |entry: u16, negative: [usize; 2], scale: f32| -> Vec<f32> {
+            let value = |j: usize| scale * [8.0, 25.0, 43.0][(entry >> (2 * j)) as usize & 3];
+            (0..8).map(|j| if negative.contains(&j) { -value(j) } else { value(j) }).collect()
+        };
+
+        let mut b = vec![0u8; 66];
+        b[..2].copy_from_slice(&f16_bytes(2.0));
+        b[2 + 8 * g + l] = 200;
+        b[2 + 8 * g + 4..][..4].copy_from_slice(&((0b11u32 << (7 * l)) | (5 << 28)).to_le_bytes());
+        assert_eq!(decode(GgmlType::IQ2XXS, &b), iq2(grids::IQ2_GRID_256[200], [0, 1], 2.0 * 5.5 / 4.0));
+
+        let mut b = vec![0u8; 74];
+        b[..2].copy_from_slice(&f16_bytes(2.0));
+        b[2 + 8 * g + 2 * l..][..2].copy_from_slice(&(400u16 | (1 << 9)).to_le_bytes());
+        b[66 + g] = 0x93;
+        assert_eq!(decode(GgmlType::IQ2XS, &b), iq2(grids::IQ2_GRID_512[400], [0, 7], 2.0 * 3.5 / 4.0));
+
+        let mut b = vec![0u8; 82];
+        b[..2].copy_from_slice(&f16_bytes(2.0));
+        b[2 + 4 * g + l] = 0x55;
+        b[66 + g] = 0b10 << (2 * l);
+        b[34 + 4 * g + l] = 0b1000_0001;
+        b[74 + g] = 0x93;
+        assert_eq!(decode(GgmlType::IQ2S, &b), iq2(grids::IQ2_GRID_1024[0x255], [0, 7], 2.0 * 3.5 / 4.0));
+
+        let mut b = vec![0u8; 98];
+        b[..2].copy_from_slice(&f16_bytes(2.0));
+        b[2 + 8 * g + 2 * l] = 100;
+        b[2 + 8 * g + 2 * l + 1] = 255;
+        b[66 + 4 * g..][..4].copy_from_slice(&((0b11u32 << (7 * l)) | (5 << 28)).to_le_bytes());
+        let want: Vec<f32> = (0..8)
+            .map(|j| {
+                let entry = grids::IQ3_GRID_256[[100, 255][j / 4]];
+                let v = 2.0 * 5.5 / 2.0 * grids::IQ3_VALUES[(entry >> (3 * (j % 4))) as usize & 7] as f32;
+                if j < 2 { -v } else { v }
+            })
+            .collect();
+        assert_eq!(decode(GgmlType::IQ3XXS, &b), want);
     }
 
     #[test]

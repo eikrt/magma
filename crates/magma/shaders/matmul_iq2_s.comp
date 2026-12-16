@@ -1,0 +1,24 @@
+#version 460
+// IQ2_S weights, repacked per 256-element block as 21 words: [0] d (f32)  [1..9) the 8 low
+// bits of the grid index per 8 elements  [9..17) their 8 signs  [17..19) the 2 high bits of
+// the indices  [19..21) a 4-bit scale per 16 elements.
+#define BLOCK_WORDS 21u
+#define BLOCK_ELEMS 256u
+#define UNITS 8u
+#include "include/matmul.glsl"
+#include "include/chunks.glsl"
+#include "include/grids.glsl"
+
+void load(uint b, uint c, out vec4 v[8]) {
+    const uint low = w[b + 1u + c];
+    const uint signs = w[b + 9u + c];
+    const uint high = byte_at(b + 17u, c);
+    const uint scales = byte_at(b + 19u, c);
+    const float d = uintBitsToFloat(w[b]) * 0.25;
+    for (uint k = 0u; k < 8u; k++) {
+        const uint l = k >> 1;
+        const uint index = ((low >> (8u * l)) & 255u) | (((high >> (2u * l)) & 3u) << 8);
+        const float s = d * (0.5 + float((scales >> (4u * (l >> 1))) & 15u));
+        v[k] = iq2_four(grid_entry(index), signs >> (8u * l), s, k & 1u);
+    }
+}

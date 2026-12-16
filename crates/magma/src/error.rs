@@ -16,7 +16,7 @@ pub enum Error {
     Tokenizer(String),
     #[error("{0}")]
     InvalidInput(String),
-    /// A Vulkan call failed or the device lacks something required.
+    /// A graphics API call failed or the device lacks something required.
     #[error("gpu: {0}")]
     Gpu(String),
     /// A worker on another machine failed or cannot be reached (see [`crate::rpc`]).

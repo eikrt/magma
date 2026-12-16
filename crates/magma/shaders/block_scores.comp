@@ -1,0 +1,37 @@
+#version 460
+// The score of every block for every token: the sum over the heads of what each finds
+// relevant in it, max(query . key, 0).
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer Queries { vec4 q[]; }; // [tok][n_head][dim]
+layout(set = 0, binding = 1) readonly buffer Keys { vec4 keys[]; }; // [block][dim]
+layout(set = 0, binding = 2) writeonly buffer Scores { float s[]; };
+
+layout(push_constant) uniform Params {
+    uint n_head;
+    uint dim;      // a multiple of four
+    uint s_stride; // blocks reserved per token in S
+    uint n_blocks;
+    uint t_off;    // row of Q and S of token 0
+    uint b_off;    // row of KEYS of block 0
+} pc;
+
+void main() {
+    const uint b = gl_GlobalInvocationID.x;
+    if (b >= pc.n_blocks) {
+        return;
+    }
+    const uint d4 = pc.dim / 4u;
+    const uint tok = pc.t_off + gl_GlobalInvocationID.y;
+    const uint key = (pc.b_off + b) * d4;
+    float total = 0.0;
+    for (uint h = 0u; h < pc.n_head; h++) {
+        const uint query = (tok * pc.n_head + h) * d4;
+        vec4 acc = vec4(0.0);
+        for (uint e = 0u; e < d4; e++) {
+            acc += q[query + e] * keys[key + e];
+        }
+        total += max(dot(acc, vec4(1.0)), 0.0);
+    }
+    s[tok * pc.s_stride + b] = total;
+}

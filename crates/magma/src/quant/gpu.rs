@@ -27,6 +27,7 @@ impl GpuLayout {
         let (kernel, block_elems, block_words, src_block_bytes) = match ty {
             GgmlType::F32 => ("matmul_f32", 32, 32, 128),
             GgmlType::F16 => ("matmul_f16", 32, 16, 64),
+            GgmlType::BF16 => ("matmul_bf16", 32, 16, 64),
             GgmlType::Q4_0 => ("matmul_q4_0", 32, 5, 18),
             GgmlType::Q5_0 => ("matmul_q5_0", 32, 6, 22),
             GgmlType::Q8_0 => ("matmul_q8_0", 32, 9, 34),
@@ -34,6 +35,12 @@ impl GpuLayout {
             GgmlType::Q4K => ("matmul_q4k", 256, 37, 144),
             GgmlType::Q5K => ("matmul_q5k", 256, 45, 176),
             GgmlType::Q6K => ("matmul_q6k", 256, 53, 210),
+            GgmlType::IQ2XXS => ("matmul_iq2_xxs", 256, 17, 66),
+            GgmlType::IQ2XS => ("matmul_iq2_xs", 256, 19, 74),
+            GgmlType::IQ2S => ("matmul_iq2_s", 256, 21, 82),
+            GgmlType::IQ3XXS => ("matmul_iq3_xxs", 256, 25, 98),
+            GgmlType::IQ4NL => ("matmul_iq4_nl", 32, 5, 18),
+            GgmlType::IQ4XS => ("matmul_iq4_xs", 256, 35, 136),
             _ => return None,
         };
         Some(Self {
@@ -71,10 +78,17 @@ pub fn repack(ty: GgmlType, src: &[u8], dst: &mut [u8]) {
     assert_eq!(dst.len() % db, 0, "destination is not whole blocks");
 
     match ty {
-        GgmlType::F32 | GgmlType::F16 => dst.copy_from_slice(src),
+        GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 => dst.copy_from_slice(src),
         // file: d(2) payload
         // gpu:  d(4) payload
-        GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q8_0 => {
+        GgmlType::Q4_0
+        | GgmlType::Q5_0
+        | GgmlType::Q8_0
+        | GgmlType::IQ2XXS
+        | GgmlType::IQ2XS
+        | GgmlType::IQ2S
+        | GgmlType::IQ3XXS
+        | GgmlType::IQ4NL => {
             for (s, d) in src.chunks_exact(sb).zip(dst.chunks_exact_mut(db)) {
                 d[0..4].copy_from_slice(&widen(&s[0..2]));
                 d[4..].copy_from_slice(&s[2..]);
@@ -132,7 +146,28 @@ pub fn repack(ty: GgmlType, src: &[u8], dst: &mut [u8]) {
                 d[84..212].copy_from_slice(&s[0..128]);
             }
         }
+        // file: d(2) high scale bits(2) low scale bits(4) qs(128)
+        // gpu:  d(4) scales(8, signed bytes) qs(128)
+        GgmlType::IQ4XS => {
+            for (s, d) in src.chunks_exact(sb).zip(dst.chunks_exact_mut(db)) {
+                d[0..4].copy_from_slice(&widen(&s[0..2]));
+                d[4..12].copy_from_slice(bytemuck::cast_slice(&super::iq4_xs_scales(&s[2..8])));
+                d[12..140].copy_from_slice(&s[8..136]);
+            }
+        }
         _ => unreachable!("GpuLayout::of returned a layout"),
+    }
+}
+
+/// The code book that the weights of this type refer to, if it is a large one.
+pub fn grid(ty: GgmlType) -> Option<&'static [u16]> {
+    use super::grids::*;
+    match ty {
+        GgmlType::IQ2XXS => Some(&IQ2_GRID_256),
+        GgmlType::IQ2XS => Some(&IQ2_GRID_512),
+        GgmlType::IQ2S => Some(&IQ2_GRID_1024),
+        GgmlType::IQ3XXS => Some(&IQ3_GRID_256),
+        _ => None,
     }
 }
 
@@ -152,6 +187,13 @@ mod tests {
             GgmlType::Q4K,
             GgmlType::Q5K,
             GgmlType::Q6K,
+            GgmlType::BF16,
+            GgmlType::IQ2XXS,
+            GgmlType::IQ2XS,
+            GgmlType::IQ2S,
+            GgmlType::IQ3XXS,
+            GgmlType::IQ4NL,
+            GgmlType::IQ4XS,
         ] {
             let l = GpuLayout::of(ty).unwrap();
             assert_eq!(

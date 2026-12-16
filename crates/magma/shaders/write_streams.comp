@@ -1,0 +1,24 @@
+#version 460
+// Add a block's output to every residual stream, with the weight
+// 2 * sigmoid(inject / n_streams) of the stream.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer Block { float block[]; };   // [tok][n]
+layout(set = 0, binding = 1) readonly buffer Inject { float inject[]; }; // rows of one per stream
+layout(set = 0, binding = 2) buffer Streams { float x[]; };              // [tok][stream][n]
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint n_streams;
+    uint i_off;
+    uint i_stride;
+} pc;
+
+void main() {
+    const uint e = gl_GlobalInvocationID.x;
+    const uint tok = gl_GlobalInvocationID.y;
+    if (e < pc.n * pc.n_streams) {
+        const float w = inject[pc.i_off + tok * pc.i_stride + e / pc.n] / float(pc.n_streams);
+        x[tok * pc.n * pc.n_streams + e] += 2.0 / (1.0 + exp(-w)) * block[tok * pc.n + e % pc.n];
+    }
+}

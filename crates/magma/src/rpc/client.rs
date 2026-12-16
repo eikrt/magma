@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use super::DEFAULT_PORT;
 use super::proto::{Conn, Kind};
 use super::weights::{Hash, hash, stage_tensors};
-use crate::backend::vk::{Gpu, GpuOptions, Stage, VkBackend};
+use crate::backend::gpu::{Device, GpuBackend, GpuOptions, Stage};
 use crate::backend::{Backend, BranchToken, LastStage, MultiBackend, Work, check_eval_args};
 use crate::error::{Error, Result};
 use crate::model::{Mixer, Model};
@@ -97,7 +97,9 @@ pub struct PipelineBackend {
     workers: Vec<Remote>,
     /// Its `n_past` stands for all stages.
     local: Box<dyn LastStage>,
-    n_embd: usize,
+    name: &'static str,
+    /// Elements per token that go from one stage to the next.
+    residual_dim: usize,
     n_vocab: usize,
     /// Slots whose cache went away without their having been told.
     lost: Vec<Cell<bool>>,
@@ -106,8 +108,8 @@ pub struct PipelineBackend {
 
 impl PipelineBackend {
     /// Connect to the workers, have them load the first layers of `model`, and load the rest
-    /// here. `progress` is told what is going on.
-    pub fn connect(
+    /// on a `G` here. `progress` is told what is going on.
+    pub fn connect<G: Device>(
         model: Arc<Model>,
         n_ctx: usize,
         n_slots: usize,
@@ -118,7 +120,7 @@ impl PipelineBackend {
         if options.workers.is_empty() {
             return Err(Error::InvalidInput("no workers were named".into()));
         }
-        VkBackend::check_model(&model)?;
+        GpuBackend::<G>::check_model(&model)?;
         let c = &model.config;
         let n_ctx = n_ctx.clamp(1, c.n_ctx_train);
         let mut found = Vec::new();
@@ -138,7 +140,7 @@ impl PipelineBackend {
             }
             None => {
                 let mut memory: Vec<u64> = found.iter().map(|f| f.device_bytes).collect();
-                memory.push(Gpu::new(gpu)?.device_local_bytes());
+                memory.push(G::new(gpu)?.device_local_bytes());
                 let (layers, head) = costs(&model, n_ctx, n_slots);
                 divide(&layers, head, &memory)?
             }
@@ -193,16 +195,17 @@ impl PipelineBackend {
             layers: first..c.n_layer,
             head: true,
         };
-        let local = VkBackend::with_stage(model.clone(), n_ctx, n_slots, stage, gpu)?;
-        Ok(Self::from_parts(workers, Box::new(local), c.n_embd, c.n_vocab))
+        let local = GpuBackend::<G>::with_stage(model.clone(), n_ctx, n_slots, stage, gpu)?;
+        Ok(Self::from_parts(workers, Box::new(local), G::PIPELINE_NAME, c.residual_dim(), c.n_vocab))
     }
 
-    fn from_parts(workers: Vec<Remote>, local: Box<dyn LastStage>, n_embd: usize, n_vocab: usize) -> Self {
+    fn from_parts(workers: Vec<Remote>, local: Box<dyn LastStage>, name: &'static str, residual_dim: usize, n_vocab: usize) -> Self {
         Self {
             lost: vec![Cell::new(false); local.n_slots()],
             workers,
             local,
-            n_embd,
+            name,
+            residual_dim,
             n_vocab,
             times: RpcTimes::default(),
         }
@@ -262,7 +265,7 @@ impl PipelineBackend {
             n_past.push(step.iter().map(|w| positions[w.slot]).collect::<Vec<_>>());
             step.iter().for_each(|w| positions[w.slot] += w.tokens.len());
         }
-        let elements: Vec<usize> = steps.iter().map(|s| s.iter().map(|w| w.tokens.len()).sum::<usize>() * self.n_embd).collect();
+        let elements: Vec<usize> = steps.iter().map(|s| s.iter().map(|w| w.tokens.len()).sum::<usize>() * self.residual_dim).collect();
 
         // Token ids take next to no room: the first worker gets all steps at once.
         let first = &mut self.workers[0];
@@ -457,7 +460,7 @@ impl Backend for PipelineBackend {
     }
 
     fn name(&self) -> &'static str {
-        "vulkan+rpc"
+        self.name
     }
 }
 
@@ -526,7 +529,7 @@ impl MultiBackend for PipelineBackend {
     }
 
     fn name(&self) -> &'static str {
-        "vulkan+rpc"
+        self.name
     }
 }
 
@@ -838,7 +841,7 @@ mod tests {
 
     fn pipeline(stages: Vec<Sums>, local: Sums) -> (PipelineBackend, Vec<Arc<Mutex<Option<TcpStream>>>>) {
         let (workers, cuts) = stages.into_iter().map(remote).unzip();
-        (PipelineBackend::from_parts(workers, Box::new(local), N_EMBD, 100), cuts)
+        (PipelineBackend::from_parts(workers, Box::new(local), "test+rpc", N_EMBD, 100), cuts)
     }
 
     fn cut(handle: &Arc<Mutex<Option<TcpStream>>>) {

@@ -2,6 +2,9 @@
 //! a [`MultiBackend`] owns several.
 
 pub mod cpu;
+pub mod gpu;
+#[cfg(target_os = "macos")]
+pub mod metal;
 pub mod vk;
 
 use crate::error::Result;

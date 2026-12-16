@@ -1,0 +1,29 @@
+#version 460
+// y[tok] (+)= sum_j weights[tok][j] * v[tok][j], for rows of `n` elements.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer Values { float v[]; };        // [tok][terms][n]
+layout(set = 0, binding = 1) readonly buffer Weights { float weights[]; }; // [tok][terms]
+layout(set = 0, binding = 2) buffer Output { float y[]; };                 // [tok][n]
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint terms;
+    uint squash;     // 1: the weights are the sigmoids of what the buffer holds
+    uint accumulate; // 1: add to Y instead of overwriting
+} pc;
+
+void main() {
+    const uint e = gl_GlobalInvocationID.x;
+    const uint tok = gl_GlobalInvocationID.y;
+    if (e >= pc.n) {
+        return;
+    }
+    float sum = 0.0;
+    for (uint j = 0u; j < pc.terms; j++) {
+        const float w = weights[tok * pc.terms + j];
+        sum += (pc.squash != 0u ? 1.0 / (1.0 + exp(-w)) : w) * v[(tok * pc.terms + j) * pc.n + e];
+    }
+    const uint at = tok * pc.n + e;
+    y[at] = pc.accumulate != 0u ? y[at] + sum : sum;
+}

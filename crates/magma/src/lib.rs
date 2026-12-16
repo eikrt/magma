@@ -1,4 +1,4 @@
-//! magma: a GGUF runtime on Vulkan.
+//! magma: a GGUF runtime on Vulkan and Metal.
 
 pub mod backend;
 pub mod batch;

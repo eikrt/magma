@@ -24,7 +24,7 @@ max_tokens = 65536
 # Overridden by `--draft N` on the command line and by a `draft` field in a server
 # request (0 turns it off there).
 enabled = false 
-# The most tokens guessed ahead at once. The Vulkan backend uses at most 7.
+# The most tokens guessed ahead at once. The GPU backends use at most 7.
 max_draft = 7
 
 [parallel]
@@ -40,9 +40,10 @@ max_draft = 7
 # Overridden by `--parallel N` on the command line (the most parts; 0 turns it off) and by
 # a `parallel` field (true or false) in a server request.
 enabled = true 
-# The most parts written side by side. Backends use at most 16. On the Vulkan backend a
-# step costs about the same for any number of tokens up to the next multiple of four, so
-# parts are written in whole groups of four, the others waiting their turn.
+# The most parts written side by side. Backends use at most 16. A step
+# costs about the same for any number of tokens up to the next multiple of four (Vulkan) or
+# eight (Metal), so parts are written in whole groups of that size, the others waiting
+# their turn.
 max_chunks = 8
 # The most tokens of one part. A part that reaches it is cut, and with `repair` brought to
 # the end of its sentence.

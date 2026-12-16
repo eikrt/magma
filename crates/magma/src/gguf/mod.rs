@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use memmap2::Mmap;
+use memmap2::{Mmap, UncheckedAdvice};
 
 pub use types::{Array, GgmlType, Value};
 
@@ -287,6 +287,18 @@ impl Gguf {
         // Bounds were validated in `open`.
         let start = shard.data_start + info.offset as usize;
         Ok(&shard.mmap[start..start + size as usize])
+    }
+
+    /// Tell the system that a tensor's data will not be read again soon, so that it is the
+    /// first to go when memory is short. Reading it still works.
+    pub fn release(&self, info: &TensorInfo) {
+        let Some(size) = info.byte_size() else { return };
+        let shard = &self.shards[info.file];
+        // SAFETY: the map is a shared one of a file and never written, so that dropped pages
+        // come back from the file with the same contents.
+        let _ = unsafe {
+            shard.mmap.unchecked_advise_range(UncheckedAdvice::DontNeed, shard.data_start + info.offset as usize, size as usize)
+        };
     }
 }
 

@@ -1,14 +1,16 @@
 # magma
 
-A GGUF runtime on Vulkan: it loads a model from a `.gguf` file and runs it with compute
-shaders on any GPU that has a Vulkan driver. It comes as a library (`magma`), a command
-line tool (`magma`) and an OpenAI-compatible server (`magma-server`).
+A GGUF runtime on Vulkan and Metal: it loads a model from a `.gguf` file and runs it with
+compute shaders on any GPU that has a Vulkan driver, or on Apple silicon. It comes as a
+library (`magma`), a command line tool (`magma`) and an OpenAI-compatible server
+(`magma-server`).
 
 ## Features
 
-- Vulkan compute backend, and a slow CPU backend that serves as the reference.
+- Vulkan and Metal compute backends, and a slow CPU backend that serves as the reference.
 - Weights are used in their quantized form: F32, F16, BF16, Q4_0, Q5_0, Q8_0, Q3_K, Q4_K,
-  Q5_K, Q6_K, IQ4_NL and IQ4_XS.
+  Q5_K, Q6_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ4_NL and IQ4_XS.
+- Mixture-of-experts models on the GPU.
 - Chat templates (Jinja) from the model file, reasoning levels, tool calls, and output
   constrained by a grammar or a JSON schema.
 - Speculative decoding: guesses the next tokens from earlier text and checks them in one
@@ -22,14 +24,24 @@ line tool (`magma`) and an OpenAI-compatible server (`magma-server`).
 
 ## Supported models
 
-Architectures (`general.architecture`): `llama`, `qwen2`, `qwen3`, `qwen35` and
-`qwen4exp`, with a BPE tokenizer (`tokenizer.ggml.model = gpt2`). Split files are read
-from their first shard.
+Architectures (`general.architecture`): `llama`, `qwen2`, `qwen3`, `qwen3moe`, `qwen35`,
+`qwen35moe` and `qwen4exp`, with a BPE tokenizer (`tokenizer.ggml.model = gpt2`). Split files
+are read from their first shard.
+
+Mixture-of-experts models need much memory for their speed: all experts have to be in
+video memory, although a token uses only a few. A Mac lets the GPU use about three quarters of
+its memory, 12 of 16 GB, which is enough for a 35B-A3B model in 2-bit quantization; magma says
+so when a model is too large. The table of n-gram embeddings of `qwen4exp` (11.5 GB) stays on
+disk, and is read where the text needs it.
 
 ## Building
 
-You need Rust (edition 2024), `glslc` from shaderc to compile the shaders at build time,
-and a Vulkan loader and driver at run time.
+You need Rust (edition 2024), and for the Vulkan backend `glslc` from shaderc to compile the
+shaders at build time, and a Vulkan loader and driver at run time.
+
+On a Mac (M1 or later), Rust and Xcode's command line tools are enough: the Metal kernels are
+compiled when the program starts. Without `glslc` the build there leaves out the Vulkan
+shaders; with it, and a Vulkan loader and MoltenVK, `--backend vulkan` works too.
 
 ```sh
 cargo build --release
@@ -50,7 +62,7 @@ magma run -m model.gguf -p "Once upon a time" -n 200
 | `tokenize` | Show how a text is split into tokens.                               |
 | `top`      | Print the most likely next tokens after a prompt.                   |
 | `bench`    | Measure prompt and generation speed (`--profile` for time per kernel). |
-| `verify`   | Compare the Vulkan backend's logits with the CPU reference.         |
+| `verify`   | Compare a GPU backend's logits with the CPU reference.              |
 | `rpc-server` | Lend this machine's GPU to magma on another machine (see [Remote workers](#remote-workers)). |
 
 Options of `run`, besides the sampling ones (`--temp`, `--top-k`, `--top-p`, `--min-p`,
@@ -60,7 +72,7 @@ Options of `run`, besides the sampling ones (`--temp`, `--top-k`, `--top-p`, `--
 |--------------------|-------------------------------------------------------------------|
 | `-n`, `--max-tokens` | The most tokens to generate (default from the configuration, else 128). |
 | `-c`, `--ctx`      | Context size in tokens (default 4096).                            |
-| `--backend`        | `vulkan` (default) or `cpu`.                                      |
+| `--backend`        | `metal` (macOS only, the default there), `vulkan` (the default elsewhere) or `cpu`. |
 | `--draft N`        | Speculative decoding, guessing up to N tokens ahead (at most 7; 0 is off). |
 | `--parallel N`     | Planned parallel decoding with up to N parts (at most 16; 0 is off). |
 | `--stop STRING`    | Stop when this string is generated (repeatable).                  |
@@ -123,7 +135,7 @@ over the cache. Responses carry llama.cpp's `timings`, with `id_slot` when there
 slots, and for a planned answer `parallel_parts`, `parallel_n`, `parallel_ms` and
 `parallel_per_second`: the speed of writing the parts alone, without the outline.
 
-`--slots N` (Vulkan) serves N requests at the same time, each in a slot with a KV cache of
+`--slots N` (not with the CPU backend) serves N requests at the same time, each in a slot with a KV cache of
 `--ctx` positions of its own. The slots that are generating share every step: the weights
 are read once per step, so on a GPU where a step of four tokens costs about twice as much
 as one of a single token, four busy slots give about twice the throughput. A request goes
@@ -207,8 +219,9 @@ model outlines in a single line, are generated as usual. A model that reasons fi
 so as usual, and the answer after its reasoning is planned.
 
 A step costs about the same for any number of tokens up to the next multiple of four on the
-Vulkan backend, so as many parts are written at a time as fill whole groups of four, the
-first ones first; the others wait. The answer is passed on in order as it is written: a
+Vulkan backend, and of eight on the Metal one, so as many parts are written at a time as fill
+whole groups of that size, the first ones first; the others wait. In mixture-of-experts models
+every token costs about the same, and all parts are written at once. The answer is passed on in order as it is written: a
 part follows as soon as the part before it has ended and the place where they meet has been
 checked (see `repair`). The outline is written with guesses at its next tokens, checked
 along with each one, which changes only its speed. `MAGMA_PLAN_TRACE=1` prints the time of
@@ -219,7 +232,7 @@ every phase, the steps by width, and why an answer was written without a plan.
 | Path                   | Contents                                                      |
 |------------------------|---------------------------------------------------------------|
 | `crates/magma`         | The library: GGUF reader, tokenizer, model, backends, sampler, grammar, templates, tools. |
-| `crates/magma/shaders` | The GLSL compute kernels.                                     |
+| `crates/magma/shaders` | The compute kernels: GLSL, and in `metal/` the same ones for Metal. |
 | `crates/magma-cli`     | The `magma` binary.                                           |
 | `crates/magma-server`  | The `magma-server` binary.                                    |
 
@@ -228,8 +241,15 @@ every phase, the steps by width, and why an answer was written without a plan.
 ```sh
 cargo test
 MAGMA_TEST_MODEL=model.gguf cargo test --test stages   # a divided model against a whole one
-magma verify -m model.gguf     # Vulkan against the CPU reference
+magma verify -m model.gguf     # the GPU against the CPU reference
 ```
+
+With mixture-of-experts models `verify` may call comparisons undecided: when two experts score
+the same but for rounding errors, the GPU and the CPU can choose different ones, and their
+logits differ from there on.
+
+`MAGMA_VALIDATION=1` turns on the Vulkan validation layers. For Metal, Apple's own variables
+do it: `MTL_DEBUG_LAYER=1` for the API and `MTL_SHADER_VALIDATION=1` for the kernels.
 
 ## License
 

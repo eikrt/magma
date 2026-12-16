@@ -1,0 +1,38 @@
+#version 460
+// For every residual stream the value times a gate that says how well the stream's query
+// matches its key: the sigmoid of the signed square root of their scaled product. One
+// workgroup per stream and token.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer Keys { float keys[]; };       // [tok][stream][n]
+layout(set = 0, binding = 1) readonly buffer Queries { float queries[]; }; // the same
+layout(set = 0, binding = 2) readonly buffer Values { float values[]; };   // [tok][n]
+layout(set = 0, binding = 3) writeonly buffer Output { float y[]; };       // [tok][stream][n]
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint n_streams;
+} pc;
+
+shared float partial[64];
+
+void main() {
+    const uint i = gl_LocalInvocationID.x;
+    const uint tok = gl_WorkGroupID.y;
+    const uint at = (tok * pc.n_streams + gl_WorkGroupID.x) * pc.n;
+    float part = 0.0;
+    for (uint e = i; e < pc.n; e += 64u) {
+        part += keys[at + e] * queries[at + e];
+    }
+    partial[i] = part;
+    barrier();
+    float s = 0.0;
+    for (uint k = 0u; k < 64u; k++) {
+        s += partial[k];
+    }
+    s /= sqrt(float(pc.n));
+    const float gate = 1.0 / (1.0 + exp(-sign(s) * sqrt(max(abs(s), 1.0e-6))));
+    for (uint e = i; e < pc.n; e += 64u) {
+        y[at + e] = values[tok * pc.n + e] * gate;
+    }
+}

@@ -1,0 +1,22 @@
+#version 460
+// IQ3_XXS weights, repacked per 256-element block as 25 words: [0] d (f32)  [1..17) a byte of
+// grid index per 4 elements  [17..25) per 32 elements four times seven signs and a 4-bit
+// scale on top.
+#define BLOCK_WORDS 25u
+#define BLOCK_ELEMS 256u
+#define UNITS 8u
+#include "include/matmul.glsl"
+#include "include/chunks.glsl"
+#include "include/grids.glsl"
+
+void load(uint b, uint c, out vec4 v[8]) {
+    const uint rest = w[b + 17u + c];
+    const float s = uintBitsToFloat(w[b]) * (0.5 + float(rest >> 28)) * 0.5;
+    for (uint k = 0u; k < 8u; k++) {
+        const uint entry = grid_entry(byte_at(b + 1u + 2u * c, k));
+        const uvec4 q = (uvec4(entry) >> uvec4(0u, 3u, 6u, 9u)) & 7u;
+        // The codes stand for 4, 12, 20 .. 52 and 62.
+        const vec4 value = vec4(4u + 8u * q + 2u * uvec4(equal(q, uvec4(7u))));
+        v[k] = with_signs(s * value, even_signs(rest >> (7u * (k >> 1))), 4u * (k & 1u));
+    }
+}

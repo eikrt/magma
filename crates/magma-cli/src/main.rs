@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use magma::backend::{Backend, FrontStage, MultiBackend};
 use magma::backend::cpu::CpuBackend;
-use magma::backend::vk::{Gpu, GpuOptions, Stage, VkBackend};
+use magma::backend::gpu::{Device, GpuBackend, GpuOptions, Stage};
 use magma::gguf::Gguf;
 use magma::rpc::{self, PipelineBackend, RpcOptions};
 use magma::sampler::SamplerParams;
@@ -14,8 +14,40 @@ use magma::Model;
 use std::io::Write;
 use std::sync::Arc;
 
+#[derive(Clone, Copy, Default, clap::ValueEnum)]
+enum BackendKind {
+    /// Reference implementation; slow.
+    Cpu,
+    /// Metal compute, on Apple silicon.
+    #[cfg(target_os = "macos")]
+    #[default]
+    Metal,
+    /// Vulkan compute.
+    #[cfg_attr(not(target_os = "macos"), default)]
+    Vulkan,
+}
+
+/// `with_gpu!(kind, G => a, cpu => b)`: `a` with `G` as the device type of a GPU backend, or
+/// `b` for the CPU.
+macro_rules! with_gpu {
+    ($kind:expr, $gpu:ident => $with:expr, cpu => $without:expr) => {
+        match $kind {
+            BackendKind::Cpu => $without,
+            #[cfg(target_os = "macos")]
+            BackendKind::Metal => {
+                type $gpu = magma::backend::metal::Gpu;
+                $with
+            }
+            BackendKind::Vulkan => {
+                type $gpu = magma::backend::vk::Gpu;
+                $with
+            }
+        }
+    };
+}
+
 #[derive(Parser)]
-#[command(name = "magma", version, about = "A GGUF runtime on Vulkan")]
+#[command(name = "magma", version, about = "A GGUF runtime on Vulkan and Metal")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -44,7 +76,7 @@ enum Command {
     },
     /// Generate a continuation of a prompt.
     Run(RunArgs),
-    /// Compare the Vulkan backend's logits with the CPU reference, position by position.
+    /// Compare a GPU backend's logits with the CPU reference, position by position.
     Verify {
         #[arg(short, long)]
         model: PathBuf,
@@ -56,6 +88,9 @@ enum Command {
         /// Largest allowed difference between any two logits.
         #[arg(long, default_value_t = 0.02)]
         tolerance: f32,
+        /// The backend to check.
+        #[arg(long, value_enum, default_value_t)]
+        backend: BackendKind,
         #[command(flatten)]
         rpc: RpcArgs,
     },
@@ -71,9 +106,9 @@ enum Command {
         gen_tokens: usize,
         #[arg(short, long, default_value_t = 4096)]
         ctx: usize,
-        #[arg(long, value_enum, default_value_t = BackendKind::Vulkan)]
+        #[arg(long, value_enum, default_value_t)]
         backend: BackendKind,
-        /// Print GPU time per kernel for the generation phase (Vulkan only).
+        /// Print GPU time per kernel for the generation phase (not with the CPU backend).
         #[arg(long)]
         profile: bool,
         /// Tokens evaluated per step of the generation phase, with logits for each of
@@ -99,6 +134,8 @@ enum Command {
         /// in ~/.cache].
         #[arg(long)]
         cache: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t)]
+        backend: BackendKind,
     },
     /// Print the most likely next tokens after a prompt, with their probabilities.
     Top {
@@ -110,7 +147,7 @@ enum Command {
         k: usize,
         #[arg(short, long, default_value_t = 4096)]
         ctx: usize,
-        #[arg(long, value_enum, default_value_t = BackendKind::Vulkan)]
+        #[arg(long, value_enum, default_value_t)]
         backend: BackendKind,
     },
 }
@@ -133,13 +170,17 @@ impl RpcArgs {
         if self.rpc.is_empty() {
             return Ok(None);
         }
-        anyhow::ensure!(matches!(kind, BackendKind::Vulkan), "--rpc needs the Vulkan backend");
         let options = RpcOptions {
             workers: self.rpc.clone(),
             split: self.rpc_split.clone(),
         };
         let gpu = GpuOptions::from_env();
-        Ok(Some(PipelineBackend::connect(model.clone(), n_ctx, n_slots, &options, &gpu, &|text| eprintln!("[rpc] {text}"))?))
+        let progress = |text: &str| eprintln!("[rpc] {text}");
+        Ok(Some(with_gpu!(
+            kind,
+            G => PipelineBackend::connect::<G>(model.clone(), n_ctx, n_slots, &options, &gpu, &progress)?,
+            cpu => anyhow::bail!("--rpc needs a GPU backend")
+        )))
     }
 }
 
@@ -156,7 +197,7 @@ struct RunArgs {
     /// Context size in tokens.
     #[arg(short, long, default_value_t = 4096)]
     ctx: usize,
-    #[arg(long, value_enum, default_value_t = BackendKind::Vulkan)]
+    #[arg(long, value_enum, default_value_t)]
     backend: BackendKind,
     /// Sampling temperature; 0 is greedy.
     #[arg(long, default_value_t = 0.8)]
@@ -195,29 +236,23 @@ struct RunArgs {
     rpc: RpcArgs,
 }
 
-#[derive(Clone, Copy, clap::ValueEnum)]
-enum BackendKind {
-    /// Reference implementation; slow.
-    Cpu,
-    /// Vulkan compute.
-    Vulkan,
-}
-
 fn make_backend(kind: BackendKind, model: &Arc<Model>, n_ctx: usize) -> Result<Box<dyn Backend>> {
-    Ok(match kind {
-        BackendKind::Cpu => Box::new(CpuBackend::new(model.clone(), n_ctx)?),
-        BackendKind::Vulkan => {
+    Ok(with_gpu!(
+        kind,
+        G => {
             let start = std::time::Instant::now();
-            let backend = VkBackend::new(model.clone(), n_ctx, &GpuOptions::from_env())?;
+            let backend = GpuBackend::<G>::new(model.clone(), n_ctx, &GpuOptions::from_env())?;
             eprintln!(
-                "[vulkan] {}: {:.2} GiB of video memory in use, loaded in {:.2?}",
+                "[{}] {}: {:.2} GiB of video memory in use, loaded in {:.2?}",
+                G::NAME,
                 backend.gpu().name(),
                 backend.device_bytes() as f64 / (1u64 << 30) as f64,
                 start.elapsed()
             );
             Box::new(backend)
-        }
-    })
+        },
+        cpu => Box::new(CpuBackend::new(model.clone(), n_ctx)?)
+    ))
 }
 
 fn main() -> Result<()> {
@@ -235,8 +270,13 @@ fn main() -> Result<()> {
             prompt,
             steps,
             tolerance,
+            backend,
             rpc,
-        } => verify(&model, &prompt, steps, tolerance, &rpc),
+        } => with_gpu!(
+            backend,
+            G => verify::<G>(&model, &prompt, steps, tolerance, backend, &rpc),
+            cpu => anyhow::bail!("the CPU backend is the reference; name a GPU backend to compare with it")
+        ),
         Command::Bench {
             model,
             prompt_tokens,
@@ -254,7 +294,11 @@ fn main() -> Result<()> {
                 bench(&model, prompt_tokens, gen_tokens, ctx, backend, profile, batch, &rpc)
             }
         }
-        Command::RpcServer { host, port, cache } => rpc_server(host, port, cache),
+        Command::RpcServer { host, port, cache, backend } => with_gpu!(
+            backend,
+            G => rpc_server::<G>(host, port, cache),
+            cpu => anyhow::bail!("a worker needs a GPU backend")
+        ),
         Command::Top {
             model,
             prompt,
@@ -273,7 +317,7 @@ fn open_backend(kind: BackendKind, model: &Arc<Model>, n_ctx: usize, rpc: &RpcAr
     }
 }
 
-fn rpc_server(host: std::net::IpAddr, port: u16, cache: Option<PathBuf>) -> Result<()> {
+fn rpc_server<G: Device>(host: std::net::IpAddr, port: u16, cache: Option<PathBuf>) -> Result<()> {
     let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     let cache = match cache {
         Some(dir) => dir,
@@ -284,7 +328,7 @@ fn rpc_server(host: std::net::IpAddr, port: u16, cache: Option<PathBuf>) -> Resu
     };
     let options = GpuOptions::from_env();
     let (name, bytes) = {
-        let gpu = Gpu::new(&options)?;
+        let gpu = G::new(&options)?;
         (gpu.name().to_string(), gpu.device_local_bytes())
     };
     let listener = std::net::TcpListener::bind((host, port)).with_context(|| format!("listening on {host}:{port}"))?;
@@ -295,7 +339,7 @@ fn rpc_server(host: std::net::IpAddr, port: u16, cache: Option<PathBuf>) -> Resu
     }
     let loader = move |model, n_ctx, n_slots, layers| -> magma::Result<Box<dyn FrontStage>> {
         let stage = Stage { layers, head: false };
-        Ok(Box::new(VkBackend::with_stage(model, n_ctx, n_slots, stage, &options)?))
+        Ok(Box::new(GpuBackend::<G>::with_stage(model, n_ctx, n_slots, stage, &options)?))
     };
     rpc::Worker::new(name, bytes, cache, Box::new(loader)).serve(&listener)?;
     Ok(())
@@ -499,19 +543,23 @@ fn eval_batched(backend: &mut dyn Backend, tokens: &[u32]) -> Result<Vec<f32>> {
     Ok(logits)
 }
 
-fn verify(path: &PathBuf, prompt: &str, steps: usize, tolerance: f32, rpc: &RpcArgs) -> Result<()> {
+/// Scores of experts that are closer than this count as equal: rounding alone makes a
+/// difference of about this size.
+const TIE: f32 = 1e-5;
+
+fn verify<G: Device>(path: &PathBuf, prompt: &str, steps: usize, tolerance: f32, kind: BackendKind, rpc: &RpcArgs) -> Result<()> {
     let model = open_model(path)?;
     let n_ctx = 512;
     let mut cpu = CpuBackend::new(model.clone(), n_ctx)?;
     // Kept concrete, for its validation messages.
-    let mut vulkan = None;
-    let mut pipeline = rpc.connect(BackendKind::Vulkan, &model, n_ctx, 1)?;
+    let mut whole = None;
+    let mut pipeline = rpc.connect(kind, &model, n_ctx, 1)?;
     let gpu: &mut dyn Backend = match &mut pipeline {
         Some(p) => p,
         None => {
-            let v = vulkan.insert(VkBackend::new(model.clone(), n_ctx, &GpuOptions::from_env())?);
-            println!("device: {}", v.gpu().name());
-            v
+            let w = whole.insert(GpuBackend::<G>::new(model.clone(), n_ctx, &GpuOptions::from_env())?);
+            println!("device: {} ({})", w.gpu().name(), G::TITLE);
+            w
         }
     };
 
@@ -519,9 +567,12 @@ fn verify(path: &PathBuf, prompt: &str, steps: usize, tolerance: f32, rpc: &RpcA
     anyhow::ensure!(tokens.len() >= 2, "the prompt must be at least two tokens long");
     anyhow::ensure!(tokens.len() + steps <= n_ctx, "prompt and steps exceed {n_ctx} tokens");
 
+    let mut issues = 0;
     let mut worst = 0f32;
     let mut failures = 0;
-    let mut check = |what: &str, cpu: &[f32], gpu: &[f32]| {
+    let mut undecided = 0;
+    // `lead`: of the closest choice between two experts up to there.
+    let mut check = |what: &str, cpu: &[f32], gpu: &[f32], lead: f32| {
         let max_diff = cpu
             .iter()
             .zip(gpu)
@@ -531,11 +582,17 @@ fn verify(path: &PathBuf, prompt: &str, steps: usize, tolerance: f32, rpc: &RpcA
         let (tc, tg) = (top_n(cpu, 10), top_n(gpu, 10));
         let overlap = tc.iter().filter(|t| tg.contains(t)).count();
         let ok = max_diff <= tolerance && same_top1;
+        // Two experts as good as tied: which one is chosen is up to rounding.
+        let tied = !ok && max_diff.is_finite() && lead < TIE;
         println!(
             "  {what:<28} max |diff| {max_diff:>9.5}  top-1 {}  top-10 overlap {overlap}/10  {}",
             if same_top1 { "same" } else { "DIFFERENT" },
-            if ok { "ok" } else { "FAIL" }
+            if ok { "ok" } else if tied { "undecided" } else { "FAIL" }
         );
+        if tied {
+            undecided += 1;
+            return;
+        }
         worst = worst.max(max_diff);
         failures += usize::from(!ok);
     };
@@ -545,14 +602,14 @@ fn verify(path: &PathBuf, prompt: &str, steps: usize, tolerance: f32, rpc: &RpcA
     let split = tokens.len() / 2;
     println!("prompt: {} tokens", tokens.len());
     let (c, g) = (eval_batched(&mut cpu, &tokens[..split])?, eval_batched(gpu, &tokens[..split])?);
-    check(&format!("batch of {split}"), &c, &g);
+    check(&format!("batch of {split}"), &c, &g, cpu.closest_choice());
     // Models with recurrent layers can only go back to a position saved like this.
     cpu.checkpoint();
     gpu.checkpoint();
     let mut last = Vec::new();
     for (i, &t) in tokens[split..].iter().enumerate() {
         let (c, g) = (cpu.eval(&[t])?, gpu.eval(&[t])?);
-        check(&format!("position {}", split + i), &c, &g);
+        check(&format!("position {}", split + i), &c, &g, cpu.closest_choice());
         last = c;
     }
 
@@ -564,6 +621,7 @@ fn verify(path: &PathBuf, prompt: &str, steps: usize, tolerance: f32, rpc: &RpcA
             &format!("generated {i} {:?}", String::from_utf8_lossy(model.tokenizer.piece(t))),
             &c,
             &g,
+            cpu.closest_choice(),
         );
         last = c;
     }
@@ -580,7 +638,7 @@ fn verify(path: &PathBuf, prompt: &str, steps: usize, tolerance: f32, rpc: &RpcA
     );
     let g = eval_batched(gpu, &tokens[keep..])?;
     let c = eval_batched(&mut cpu, &tokens[keep..])?;
-    check(&format!("rewind to {keep}, batch of {}", tokens.len() - keep), &c, &g);
+    check(&format!("rewind to {keep}, batch of {}", tokens.len() - keep), &c, &g, cpu.closest_choice());
 
     // 4. Branches: sequences continued from a shared beginning in one cache must each give
     //    the logits they give alone. Branch `b` continues with the tokens that follow,
@@ -614,13 +672,13 @@ fn verify(path: &PathBuf, prompt: &str, steps: usize, tolerance: f32, rpc: &RpcA
             for s in (0..n_steps).filter(|s| s + b < n_steps) {
                 let alone = cpu.eval(&[rest[b + s]])?;
                 let (c, g) = &side_by_side[s];
-                check(&format!("branch {b} step {s} (cpu)"), &alone, &c[b]);
-                check(&format!("branch {b} step {s}"), &alone, &g[b]);
+                check(&format!("branch {b} step {s} (cpu)"), &alone, &c[b], f32::INFINITY);
+                check(&format!("branch {b} step {s}"), &alone, &g[b], cpu.closest_choice());
             }
             if b == 0 {
                 let alone = cpu.eval(&[rest[0]])?;
-                check("child of branch 0 (cpu)", &alone, &child_cpu[0]);
-                check("child of branch 0", &alone, &child_gpu[0]);
+                check("child of branch 0 (cpu)", &alone, &child_cpu[0], f32::INFINITY);
+                check("child of branch 0", &alone, &child_gpu[0], cpu.closest_choice());
             }
         }
         gpu.truncate(split);
@@ -634,11 +692,13 @@ fn verify(path: &PathBuf, prompt: &str, steps: usize, tolerance: f32, rpc: &RpcA
     if tokens.len() >= 8 {
         use magma::backend::Work;
         let n_slots = 3;
+        // Large models do not fit twice.
+        issues += whole.take().map_or(0, |w| w.gpu().validation_issues());
         // A worker serves one connection at a time.
         let remote = pipeline.take().is_some();
-        let mut multi: Box<dyn MultiBackend> = match rpc.connect(BackendKind::Vulkan, &model, n_ctx, n_slots)? {
+        let mut multi: Box<dyn MultiBackend> = match rpc.connect(kind, &model, n_ctx, n_slots)? {
             Some(p) if remote => Box::new(p),
-            _ => Box::new(VkBackend::with_slots(model.clone(), n_ctx, n_slots, &GpuOptions::from_env())?),
+            _ => Box::new(GpuBackend::<G>::with_slots(model.clone(), n_ctx, n_slots, &GpuOptions::from_env())?),
         };
         let seqs: Vec<&[u32]> = (0..n_slots).map(|s| &tokens[s..]).collect();
         // Tokens fed per step: a prompt chunk first, then one or two at a time.
@@ -696,7 +756,7 @@ fn verify(path: &PathBuf, prompt: &str, steps: usize, tolerance: f32, rpc: &RpcA
             for (i, &t) in seqs[s].iter().enumerate() {
                 let alone = cpu.eval(&[t])?;
                 for (_, _, row) in seen.iter().filter(|(slot, at, _)| *slot == s && *at == i) {
-                    check(&format!("slot {s} position {i}"), &alone, row);
+                    check(&format!("slot {s} position {i}"), &alone, row, cpu.closest_choice());
                 }
             }
         }
@@ -705,10 +765,16 @@ fn verify(path: &PathBuf, prompt: &str, steps: usize, tolerance: f32, rpc: &RpcA
         println!("  slots: not checked (the prompt is too short)");
     }
 
-    let issues = vulkan.as_ref().map_or(0, |v| v.gpu().validation_issues());
+    issues += whole.as_ref().map_or(0, |w| w.gpu().validation_issues());
     println!("worst difference: {worst:.5} (tolerance {tolerance}), validation messages: {issues}");
+    if undecided > 0 {
+        println!(
+            "{undecided} comparison(s) undecided: before them two experts scored within {TIE} of each other, so that \
+             rounding decides between them; another --prompt avoids that"
+        );
+    }
     anyhow::ensure!(failures == 0, "{failures} comparison(s) failed");
-    anyhow::ensure!(issues == 0, "Vulkan validation reported {issues} problem(s)");
+    anyhow::ensure!(issues == 0, "{} validation reported {issues} problem(s)", G::TITLE);
     println!("OK");
     Ok(())
 }
@@ -779,6 +845,32 @@ fn bench_branches(path: &PathBuf, prompt_tokens: usize, steps: usize, ctx: usize
     Ok(())
 }
 
+/// A GPU backend with its profiler, whatever its device.
+trait Profiled: Backend {
+    /// Measure from now on.
+    fn start(&mut self) -> magma::Result<()>;
+    /// `(kernel, dispatches, total milliseconds)`, slowest first.
+    fn kernels(&self) -> Vec<(String, u64, f64)>;
+    /// Host time by phase, in milliseconds.
+    fn host(&self) -> [(&'static str, f64); 4];
+}
+
+impl<G: Device> Profiled for GpuBackend<G> {
+    fn start(&mut self) -> magma::Result<()> {
+        self.enable_profiling()?;
+        self.reset_host_profile();
+        Ok(())
+    }
+
+    fn kernels(&self) -> Vec<(String, u64, f64)> {
+        self.profile()
+    }
+
+    fn host(&self) -> [(&'static str, f64); 4] {
+        self.host_profile()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn bench(
     path: &PathBuf,
@@ -795,19 +887,20 @@ fn bench(
     anyhow::ensure!(prompt_tokens >= 1, "the prompt needs at least one token");
     anyhow::ensure!(prompt_tokens + gen_tokens <= ctx, "prompt and generated tokens exceed the context");
 
-    // The Vulkan backend is kept concrete so its profiler is reachable.
-    let mut vulkan = None;
+    let mut gpu: Option<Box<dyn Profiled>> = None;
     let mut other = None;
     let mut pipeline = rpc.connect(kind, &model, ctx, 1)?;
     anyhow::ensure!(!profile || pipeline.is_none(), "--profile does not work with --rpc");
-    match kind {
-        _ if pipeline.is_some() => {}
-        BackendKind::Vulkan => vulkan = Some(VkBackend::new(model.clone(), ctx, &GpuOptions::from_env())?),
-        _ => other = Some(make_backend(kind, &model, ctx)?),
+    if pipeline.is_none() {
+        with_gpu!(
+            kind,
+            G => gpu = Some(Box::new(GpuBackend::<G>::new(model.clone(), ctx, &GpuOptions::from_env())?)),
+            cpu => other = Some(make_backend(kind, &model, ctx)?)
+        );
     }
-    anyhow::ensure!(!profile || vulkan.is_some(), "--profile needs the Vulkan backend");
-    let backend: &mut dyn Backend = match (&mut vulkan, &mut other, &mut pipeline) {
-        (Some(v), ..) => v,
+    anyhow::ensure!(!profile || gpu.is_some(), "--profile needs a GPU backend");
+    let backend: &mut dyn Backend = match (&mut gpu, &mut other, &mut pipeline) {
+        (Some(g), ..) => &mut **g,
         (_, Some(o), _) => &mut **o,
         (.., Some(p)) => p,
         _ => unreachable!("one backend was created"),
@@ -822,6 +915,16 @@ fn bench(
     backend.eval(&prompt[..1])?;
     backend.truncate(0);
 
+    // Without tokens to generate, the profile is that of the prompt.
+    if profile && gen_tokens == 0 {
+        gpu.as_mut().expect("checked above").start()?;
+    }
+    let backend: &mut dyn Backend = match (&mut gpu, &mut other, &mut pipeline) {
+        (Some(g), ..) => &mut **g,
+        (_, Some(o), _) => &mut **o,
+        (.., Some(p)) => p,
+        _ => unreachable!("one backend was created"),
+    };
     let start = std::time::Instant::now();
     let mut logits = Vec::new();
     for chunk in prompt.chunks(backend.max_batch()) {
@@ -832,13 +935,11 @@ fn bench(
     if let Some(p) = &mut pipeline {
         p.take_times();
     }
-    if profile {
-        let v = vulkan.as_mut().expect("checked above");
-        v.enable_profiling()?;
-        v.reset_host_profile();
+    if profile && gen_tokens > 0 {
+        gpu.as_mut().expect("checked above").start()?;
     }
-    let backend: &mut dyn Backend = match (&mut vulkan, &mut other, &mut pipeline) {
-        (Some(v), ..) => v,
+    let backend: &mut dyn Backend = match (&mut gpu, &mut other, &mut pipeline) {
+        (Some(g), ..) => &mut **g,
         (_, Some(o), _) => &mut **o,
         (.., Some(p)) => p,
         _ => unreachable!("one backend was created"),
@@ -880,21 +981,25 @@ fn bench(
             ms(t.network())
         );
     }
-    if let Some(v) = vulkan.as_ref().filter(|_| profile) {
-        let rows = v.profile();
+    if let Some(g) = gpu.as_ref().filter(|_| profile) {
+        let (what, n_tokens, time) = match gen_tokens {
+            0 => ("prompt", prompt_tokens, prompt_time),
+            n => ("generated", n, gen_time),
+        };
+        let rows = g.kernels();
         let total: f64 = rows.iter().map(|r| r.2).sum();
-        println!("GPU time per generated token: {:.2} ms (wall {:.2} ms)", total / gen_tokens.max(1) as f64, gen_time.as_secs_f64() * 1e3 / gen_tokens.max(1) as f64);
+        println!("GPU time per {what} token: {:.2} ms (wall {:.2} ms)", total / n_tokens as f64, time.as_secs_f64() * 1e3 / n_tokens as f64);
         for (name, n, ms) in rows {
             println!(
-                "  {name:<12} {:>5.1}%  {:>8.3} ms/token  {:>4} dispatches/token",
+                "  {name:<22} {:>5.1}%  {:>8.3} ms/token  {:>4} dispatches/token",
                 ms / total * 100.0,
-                ms / gen_tokens.max(1) as f64,
-                n / gen_tokens.max(1) as u64
+                ms / n_tokens as f64,
+                n / n_tokens as u64
             );
         }
-        println!("Host time per generated token:");
-        for (name, ms) in v.host_profile() {
-            println!("  {name:<12} {:>8.3} ms/token", ms / gen_tokens.max(1) as f64);
+        println!("Host time per {what} token:");
+        for (name, ms) in g.host() {
+            println!("  {name:<12} {:>8.3} ms/token", ms / n_tokens as f64);
         }
     }
     Ok(())

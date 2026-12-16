@@ -1,0 +1,74 @@
+#version 460
+// Which of the complete blocks before each token are its `budget` best: those that score
+// higher than cut.x, and with just that score those up to number cut.y, so that of equal ones
+// the first are chosen. One workgroup per token.
+//
+// Scores are not negative, so their bits are in the order of their values.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer Scores { uint s[]; };
+layout(set = 0, binding = 1) writeonly buffer Cuts { uvec2 cut[]; };
+
+layout(push_constant) uniform Params {
+    uint s_stride;
+    uint members;
+    uint n_past;
+    uint budget;
+    uint t_off;
+} pc;
+
+shared uint partial[64];
+
+uint group_sum(uint v) {
+    partial[gl_LocalInvocationID.x] = v;
+    barrier();
+    uint total = 0u;
+    for (uint k = 0u; k < 64u; k++) {
+        total += partial[k];
+    }
+    barrier();
+    return total;
+}
+
+void main() {
+    const uint i = gl_LocalInvocationID.x;
+    const uint tok = pc.t_off + gl_WorkGroupID.x;
+    const uint n = (pc.n_past + gl_WorkGroupID.x + 1u) / pc.members;
+    const uint own = tok * pc.s_stride;
+    if (n <= pc.budget) {
+        if (i == 0u) {
+            cut[tok] = uvec2(0u, 0xFFFFFFFFu);
+        }
+        return;
+    }
+    // The highest score that enough blocks reach, bit by bit.
+    uint score = 0u;
+    for (uint bit = 1u << 30; bit != 0u; bit >>= 1) {
+        uint reach = 0u;
+        for (uint b = i; b < n; b += 64u) {
+            reach += uint(s[own + b] >= (score | bit));
+        }
+        if (group_sum(reach) >= pc.budget) {
+            score |= bit;
+        }
+    }
+    uint above = 0u;
+    for (uint b = i; b < n; b += 64u) {
+        above += uint(s[own + b] > score);
+    }
+    // Of those with just this score the first ones fill the budget.
+    const uint rest = pc.budget - group_sum(above);
+    uint last = 0u;
+    for (uint bit = 1u << findMSB(n); bit != 0u; bit >>= 1) {
+        uint before = 0u;
+        for (uint b = i; b < min(n, last | bit); b += 64u) {
+            before += uint(s[own + b] == score);
+        }
+        if (group_sum(before) < rest) {
+            last |= bit;
+        }
+    }
+    if (i == 0u) {
+        cut[tok] = uvec2(score, last);
+    }
+}

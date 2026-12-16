@@ -1,10 +1,14 @@
 //! Vulkan instance, device selection and the logical device.
 
 use std::ffi::{CStr, c_void};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ash::vk;
 
+use super::buffer::Buffer;
+use super::kernel::{Kernel, MATMUL_BATCH, MATMUL_DECODE, Recorder, Runner, SHADERS};
+use crate::backend::gpu::{Device, GpuOptions, MatmulShape, Placement};
 use crate::error::{Error, Result};
 
 const VALIDATION_LAYER: &CStr = c"VK_LAYER_KHRONOS_validation";
@@ -13,24 +17,15 @@ pub(crate) fn vk_err(what: &str) -> impl FnOnce(vk::Result) -> Error + '_ {
     move |e| Error::Gpu(format!("{what}: {e}"))
 }
 
-/// Options for [`Gpu::new`].
-#[derive(Debug, Clone, Default)]
-pub struct GpuOptions {
-    /// Index into the list of physical devices; `None` picks a discrete GPU if there is one.
-    pub device_index: Option<usize>,
-    /// Enable the Khronos validation layer (fails if it is not installed).
-    pub validation: bool,
-}
+/// Invocations per workgroup of the decode-shaped and of the batch-shaped matmul kernels.
+const MATMUL_LOCAL: u32 = 64;
+const MATMUL_LOCAL_BATCH: u32 = 32;
 
-impl GpuOptions {
-    /// Options from the environment: `MAGMA_DEVICE=<index>`, `MAGMA_VALIDATION=1`.
-    pub fn from_env() -> Self {
-        Self {
-            device_index: std::env::var("MAGMA_DEVICE").ok().and_then(|v| v.parse().ok()),
-            validation: std::env::var("MAGMA_VALIDATION").is_ok_and(|v| v != "0" && !v.is_empty()),
-        }
-    }
-}
+// Each invocation below `rows * tokens` reduces one output of its set.
+const _: () = assert!(MATMUL_DECODE.0 * MATMUL_DECODE.1 * MATMUL_DECODE.2 <= MATMUL_LOCAL);
+const _: () = assert!(MATMUL_BATCH.0 * MATMUL_BATCH.1 * MATMUL_BATCH.2 <= MATMUL_LOCAL_BATCH);
+const _: () = assert!(MATMUL_LOCAL % MATMUL_DECODE.2 == 0);
+const _: () = assert!(MATMUL_LOCAL_BATCH % MATMUL_BATCH.2 == 0);
 
 /// Counts validation messages of severity warning or error.
 struct DebugState {
@@ -75,8 +70,55 @@ pub struct Gpu {
     debug: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT, Box<DebugState>)>,
 }
 
-impl Gpu {
-    pub fn new(options: &GpuOptions) -> Result<Self> {
+impl Device for Gpu {
+    const NAME: &'static str = "vulkan";
+    const PIPELINE_NAME: &'static str = "vulkan+rpc";
+    const TITLE: &'static str = "Vulkan";
+    const GRID_AFTER_WEIGHTS: bool = true;
+
+    /// Batches use the kernels that share weight decoding between tokens, also when they are
+    /// smaller than a workgroup's share of tokens; single tokens the ones that share
+    /// activation loads between rows.
+    const MATMUL: &'static [MatmulShape] = &[
+        MatmulShape {
+            suffix: "",
+            min_tokens: 1,
+            rows: MATMUL_DECODE.0,
+            tokens: MATMUL_DECODE.1,
+            sets: MATMUL_DECODE.2,
+            local: MATMUL_LOCAL,
+        },
+        MatmulShape {
+            suffix: "_batch",
+            min_tokens: 2,
+            rows: MATMUL_BATCH.0,
+            tokens: MATMUL_BATCH.1,
+            sets: MATMUL_BATCH.2,
+            local: MATMUL_LOCAL_BATCH,
+        },
+    ];
+
+    /// The matmul kernels work on tokens in groups of this many: a step of five tokens costs
+    /// about as much as one of eight (`magma bench --branches` shows it).
+    const TOKEN_GROUP: usize = 4;
+
+    const ATTN_TOKENS: usize = 1;
+
+    type Buffer = Buffer;
+    type Kernel = Kernel;
+    type Recorder<'a> = Recorder<'a>;
+    type Runner = Runner;
+
+    /// Without a device index, picks a discrete GPU if there is one. Validation needs the
+    /// Khronos validation layer.
+    fn new(options: &GpuOptions) -> Result<Self> {
+        if SHADERS.is_empty() {
+            return Err(Error::Gpu(
+                "this build has no Vulkan shaders, because there was no `glslc` (from shaderc) to compile them; \
+                 build again with the GLSLC environment variable naming it"
+                    .into(),
+            ));
+        }
         // SAFETY: loading the system Vulkan loader runs its initialisers; there is no other
         // way to obtain an entry point.
         let entry = unsafe { ash::Entry::load() }.map_err(|e| {
@@ -224,32 +266,45 @@ impl Gpu {
         })
     }
 
-    pub fn name(&self) -> &str {
+    fn name(&self) -> &str {
         &self.name
     }
 
-    /// Number of validation warnings and errors reported so far (0 without validation).
-    pub fn validation_issues(&self) -> usize {
+    fn validation_issues(&self) -> usize {
         self.debug
             .as_ref()
             .map_or(0, |d| d.2.issues.load(Ordering::Relaxed))
     }
 
+    /// Total size of device-local heaps, in bytes.
+    fn device_local_bytes(&self) -> u64 {
+        self.memory.memory_heaps[..self.memory.memory_heap_count as usize]
+            .iter()
+            .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .map(|h| h.size)
+            .sum()
+    }
+    fn buffer(self: &Arc<Self>, size: u64, placement: Placement) -> Result<Buffer> {
+        Buffer::new(self, size, placement)
+    }
+
+    /// `local` becomes specialization constant 0.
+    fn kernel(self: &Arc<Self>, name: &str, n_bindings: usize, push_size: usize, local: Option<u32>) -> Result<Kernel> {
+        Kernel::new(self, name, n_bindings, push_size, local)
+    }
+
+    fn runner(self: &Arc<Self>) -> Result<Runner> {
+        Runner::new(self)
+    }
+}
+
+impl Gpu {
     /// Index of a memory type allowed by `type_bits` having all of `flags`.
     pub(crate) fn memory_type(&self, type_bits: u32, flags: vk::MemoryPropertyFlags) -> Option<u32> {
         (0..self.memory.memory_type_count).find(|&i| {
             type_bits & (1 << i) != 0
                 && self.memory.memory_types[i as usize].property_flags.contains(flags)
         })
-    }
-
-    /// Total size of device-local heaps, in bytes.
-    pub fn device_local_bytes(&self) -> u64 {
-        self.memory.memory_heaps[..self.memory.memory_heap_count as usize]
-            .iter()
-            .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
-            .map(|h| h.size)
-            .sum()
     }
 }
 

@@ -1,0 +1,33 @@
+#version 460
+// Take the positions of blocks that are not among a token's best (see block_cut.comp) out of
+// its attention: their scores become so low that the softmax gives them no weight. Tokens see
+// all of the block that is not complete yet.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) buffer Scores { float scores[]; }; // [tok][head][position]
+layout(set = 0, binding = 1) readonly buffer BlockScores { uint s[]; };
+layout(set = 0, binding = 2) readonly buffer Cuts { uvec2 cut[]; };
+
+layout(push_constant) uniform Params {
+    uint n_head;
+    uint a_stride; // positions reserved per (token, head) in SCORES
+    uint s_stride;
+    uint members;
+    uint n_past;
+    uint t_off;
+} pc;
+
+void main() {
+    const uint p = gl_GlobalInvocationID.x;
+    const uint n_vis = pc.n_past + gl_GlobalInvocationID.z + 1u;
+    const uint b = p / pc.members;
+    if (p >= n_vis || b >= n_vis / pc.members) {
+        return;
+    }
+    const uint tok = pc.t_off + gl_GlobalInvocationID.z;
+    const uint score = s[tok * pc.s_stride + b];
+    const uvec2 c = cut[tok];
+    if (score < c.x || (score == c.x && b > c.y)) {
+        scores[(tok * pc.n_head + gl_GlobalInvocationID.y) * pc.a_stride + p] = -1.0e30;
+    }
+}

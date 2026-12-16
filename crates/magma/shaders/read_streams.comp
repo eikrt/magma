@@ -1,0 +1,28 @@
+#version 460
+// The input of a block: the mean of the residual streams, each multiplied with the sigmoid of
+// its gates.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer Streams { float x[]; };   // [tok][stream][n]
+layout(set = 0, binding = 1) readonly buffer Gates { float gates[]; }; // the same
+layout(set = 0, binding = 2) writeonly buffer Output { float y[]; };   // [tok][n]
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint n_streams;
+    uint y_off;
+} pc;
+
+void main() {
+    const uint e = gl_GlobalInvocationID.x;
+    const uint tok = gl_GlobalInvocationID.y;
+    if (e >= pc.n) {
+        return;
+    }
+    float sum = 0.0;
+    for (uint s = 0u; s < pc.n_streams; s++) {
+        const uint from = (tok * pc.n_streams + s) * pc.n + e;
+        sum += x[from] / (1.0 + exp(-gates[from]));
+    }
+    y[pc.y_off + tok * pc.n + e] = sum / float(pc.n_streams);
+}

@@ -26,9 +26,11 @@ pub fn hash(bytes: &[u8]) -> Hash {
 
 /// The tensors that a stage of these layers reads, in an order both ends agree on.
 pub fn stage_tensors(model: &Model, layers: &Range<usize>) -> Vec<TensorInfo> {
+    let ngrams = model.tensors.layers.get(layers.clone()).is_some_and(|l| l.iter().any(|l| l.ple.is_some()));
+    let table = model.tensors.ple_table.as_ref().filter(|_| ngrams).map(|t| t.name.as_str());
     let needed = |name: &str| match name.strip_prefix("blk.") {
         Some(rest) => rest.split('.').next().and_then(|n| n.parse().ok()).is_some_and(|n: usize| layers.contains(&n)),
-        None => name.starts_with("rope_") || name == "token_embd.weight" && layers.start == 0,
+        None => Some(name) == table || name.starts_with("rope_") || name == "token_embd.weight" && layers.start == 0,
     };
     // Types without a known size are refused when the model is loaded, if it uses them.
     let tensors = model.gguf.tensors().iter();

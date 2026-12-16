@@ -1,0 +1,47 @@
+#version 460
+// The `n_used` experts with the highest scores for each token, the best first (of equal ones
+// the first), and their weights: their probabilities among all experts, divided by the sum of
+// the chosen ones', which is the softmax of the chosen alone. One workgroup per token.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer Scores { float s[]; };      // [tok][n_expert]
+layout(set = 0, binding = 1) writeonly buffer Ids { uint ids[]; };       // [tok][n_used]
+layout(set = 0, binding = 2) writeonly buffer Weights { float weights[]; }; // the same
+
+layout(push_constant) uniform Params {
+    uint n_expert;
+    uint n_used; // at most MAX_USED
+} pc;
+
+const uint MAX_USED = 64u;
+shared uint chosen[MAX_USED];
+
+void main() {
+    const uint i = gl_LocalInvocationID.x;
+    const uint from = gl_WorkGroupID.x * pc.n_expert;
+    // Scores that are not numbers leave places empty; they must still name an expert.
+    chosen[i] = 0u;
+    barrier();
+    for (uint e = i; e < pc.n_expert; e += 64u) {
+        const float own = s[from + e];
+        uint rank = 0u;
+        for (uint o = 0u; o < pc.n_expert; o++) {
+            const float other = s[from + o];
+            rank += uint(other > own || (other == own && o < e));
+        }
+        if (rank < pc.n_used) {
+            chosen[rank] = e;
+        }
+    }
+    barrier();
+    if (i < pc.n_used) {
+        const float best = s[from + chosen[0]];
+        float sum = 0.0;
+        for (uint j = 0u; j < pc.n_used; j++) {
+            sum += exp(s[from + chosen[j]] - best);
+        }
+        const uint at = gl_WorkGroupID.x * pc.n_used + i;
+        ids[at] = chosen[i];
+        weights[at] = exp(s[from + chosen[i]] - best) / sum;
+    }
+}

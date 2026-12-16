@@ -5,9 +5,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use clap::Parser;
 use magma::Model;
-use magma::backend::Backend;
+use magma::backend::{Backend, MultiBackend};
 use magma::backend::cpu::CpuBackend;
-use magma::backend::vk::{GpuOptions, VkBackend};
+use magma::backend::gpu::{Device, GpuBackend, GpuOptions};
 use magma::rpc::{PipelineBackend, RpcOptions};
 use magma::template::ChatTemplate;
 use magma_server::engine::Engine;
@@ -29,13 +29,13 @@ struct Args {
     /// Context size in tokens, of each slot.
     #[arg(short, long, default_value_t = 4096)]
     ctx: usize,
-    /// Requests generated at the same time, each in a slot with a cache of its own (Vulkan
-    /// only). A step for several costs little more than one for a single request, so the
-    /// throughput grows with the slots that are busy, best in multiples of four; each slot
+    /// Requests generated at the same time, each in a slot with a cache of its own (not with
+    /// the CPU backend). A step for several costs little more than one for a single request, so the
+    /// throughput grows with the slots that are busy, best in multiples of four (eight on Metal); each slot
     /// takes the video memory of a cache of `--ctx` positions.
     #[arg(short = 's', long, default_value_t = 1)]
     slots: usize,
-    #[arg(long, value_enum, default_value_t = BackendKind::Vulkan)]
+    #[arg(long, value_enum, default_value_t)]
     backend: BackendKind,
     /// Workers on other machines (`magma rpc-server`) that take the first layers of the
     /// model, as HOST[:PORT],... in the order of the layers.
@@ -55,11 +55,45 @@ struct Args {
     log_prompts: bool,
 }
 
-#[derive(Clone, Copy, clap::ValueEnum)]
+#[derive(Clone, Copy, Default, clap::ValueEnum)]
 enum BackendKind {
+    /// On Apple silicon.
+    #[cfg(target_os = "macos")]
+    #[default]
+    Metal,
+    #[cfg_attr(not(target_os = "macos"), default)]
     Vulkan,
     /// Reference implementation; slow.
     Cpu,
+}
+
+/// The engine on a `G`, or on remote workers and a `G`.
+fn gpu_engine<G: Device>(args: &Args, model: &Arc<Model>) -> Result<std::io::Result<Engine>> {
+    let options = GpuOptions::from_env();
+    if !args.rpc.is_empty() {
+        let rpc = RpcOptions {
+            workers: args.rpc.clone(),
+            split: args.rpc_split.clone(),
+        };
+        let progress = |text: &str| eprintln!("[rpc] {text}");
+        let backend = PipelineBackend::connect::<G>(model.clone(), args.ctx, args.slots, &rpc, &options, &progress)?;
+        return Ok(engine(args, model, backend));
+    }
+    let backend = GpuBackend::<G>::with_slots(model.clone(), args.ctx, args.slots, &options)?;
+    eprintln!(
+        "{}: {:.2} GiB of video memory in use",
+        backend.gpu().name(),
+        backend.device_bytes() as f64 / (1u64 << 30) as f64
+    );
+    Ok(engine(args, model, backend))
+}
+
+fn engine(args: &Args, model: &Model, backend: impl Backend + MultiBackend + 'static) -> std::io::Result<Engine> {
+    if args.slots == 1 {
+        Engine::new(model.tokenizer.clone(), Box::new(backend))
+    } else {
+        Engine::with_slots(model.tokenizer.clone(), Box::new(backend))
+    }
 }
 
 fn main() -> Result<()> {
@@ -69,39 +103,15 @@ fn main() -> Result<()> {
     let model = Arc::new(Model::open(&args.model).with_context(|| format!("loading {}", args.model.display()))?);
     anyhow::ensure!(args.slots >= 1, "--slots must be at least 1");
     let engine = match args.backend {
-        BackendKind::Cpu if !args.rpc.is_empty() => anyhow::bail!("--rpc needs the Vulkan backend"),
-        BackendKind::Vulkan if !args.rpc.is_empty() => {
-            let options = RpcOptions {
-                workers: args.rpc.clone(),
-                split: args.rpc_split.clone(),
-            };
-            let progress = |text: &str| eprintln!("[rpc] {text}");
-            let backend =
-                PipelineBackend::connect(model.clone(), args.ctx, args.slots, &options, &GpuOptions::from_env(), &progress)?;
-            if args.slots == 1 {
-                Engine::new(model.tokenizer.clone(), Box::new(backend))
-            } else {
-                Engine::with_slots(model.tokenizer.clone(), Box::new(backend))
-            }
-        }
         BackendKind::Cpu => {
+            anyhow::ensure!(args.rpc.is_empty(), "--rpc needs a GPU backend");
             anyhow::ensure!(args.slots == 1, "the CPU backend serves one slot only");
             let backend: Box<dyn Backend> = Box::new(CpuBackend::new(model.clone(), args.ctx)?);
             Engine::new(model.tokenizer.clone(), backend)
         }
-        BackendKind::Vulkan => {
-            let backend = VkBackend::with_slots(model.clone(), args.ctx, args.slots, &GpuOptions::from_env())?;
-            eprintln!(
-                "{}: {:.2} GiB of video memory in use",
-                backend.gpu().name(),
-                backend.device_bytes() as f64 / (1u64 << 30) as f64
-            );
-            if args.slots == 1 {
-                Engine::new(model.tokenizer.clone(), Box::new(backend))
-            } else {
-                Engine::with_slots(model.tokenizer.clone(), Box::new(backend))
-            }
-        }
+        #[cfg(target_os = "macos")]
+        BackendKind::Metal => gpu_engine::<magma::backend::metal::Gpu>(&args, &model)?,
+        BackendKind::Vulkan => gpu_engine::<magma::backend::vk::Gpu>(&args, &model)?,
     }
     .context("starting the worker threads")?;
     let n_ctx = engine.n_ctx();

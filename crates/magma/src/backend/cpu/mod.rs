@@ -102,6 +102,9 @@ pub struct CpuBackend {
     /// The recurrent state of every branch, which started as a copy of its parent's or of
     /// the shared one. Empty for models without recurrent layers.
     branch_states: HashMap<u32, Vec<Recurrent>>,
+    /// For every cached position the smallest lead that an expert chosen for it had over the
+    /// best one left out; infinite without experts.
+    leads: Vec<f32>,
     n_ctx: usize,
     n_past: usize,
 }
@@ -215,9 +218,19 @@ impl CpuBackend {
             tokens: Vec::new(),
             owners: vec![0; n_ctx],
             branch_states: HashMap::new(),
+            leads: Vec::new(),
             n_ctx,
             n_past: 0,
         })
+    }
+}
+
+impl CpuBackend {
+    /// The closest decision between two experts in the cached positions, as the difference of
+    /// their scores. Where it is no larger than rounding errors another backend may rightly
+    /// choose the other expert, and all logits from there on differ.
+    pub fn closest_choice(&self) -> f32 {
+        self.leads.iter().take(self.n_past).copied().fold(f32::INFINITY, f32::min)
     }
 }
 
@@ -538,23 +551,27 @@ fn expert<'a>(model: &'a Model, stack: &TensorInfo, e: usize, n_expert: usize) -
 
 /// Feed-forward block made of many small ones, of which each token uses the few its router
 /// scores highest, plus one shared by all tokens.
-fn moe_ffn(model: &Model, t: &MoeTensors, shared_gate: Option<&[f32]>, h: &[f32], n: usize) -> Result<Vec<f32>> {
+fn moe_ffn(model: &Model, t: &MoeTensors, shared_gate: Option<&[f32]>, h: &[f32], n: usize, leads: &mut [f32]) -> Result<Vec<f32>> {
     let c = &model.config;
     let m = c.moe.as_ref().expect("expert tensors imply expert parameters");
     let n_embd = c.n_embd;
     let scores = ops::linear_layer(model, &t.router, h, n)?;
 
     let mut out = vec![0f32; n * n_embd];
-    for ((out, x), scores) in out
+    for (((out, x), scores), lead) in out
         .chunks_exact_mut(n_embd)
         .zip(h.chunks_exact(n_embd))
         .zip(scores.chunks_exact(m.n_expert))
+        .zip(leads)
     {
         let mut probs = scores.to_vec();
         ops::softmax(&mut probs);
         let mut order: Vec<usize> = (0..m.n_expert).collect();
         order.sort_unstable_by(|&a, &b| probs[b].total_cmp(&probs[a]).then(a.cmp(&b)));
         let chosen = &order[..m.n_used];
+        if let Some(&next) = order.get(m.n_used) {
+            *lead = lead.min(scores[chosen[m.n_used - 1]] - scores[next]);
+        }
         let total: f32 = chosen.iter().map(|&e| probs[e]).sum();
         for &e in chosen {
             let gate = ops::linear_raw(t.gate.ty, expert(model, &t.gate, e, m.n_expert)?, n_embd, m.n_ff, x, 1)?;
@@ -605,6 +622,34 @@ fn ple_rows(p: &PleConfig, tokens: &[TokenId], at: usize, rows: &mut Vec<u64>) {
     }
 }
 
+/// The n-gram embeddings (`[tokens, width]`) of the tokens from `n_past` on.
+pub(crate) fn ngram_embeddings(model: &Model, tokens: &[TokenId], n_past: usize) -> Result<Vec<f32>> {
+    let (Some(p), Some(table)) = (&model.config.ple, &model.tensors.ple_table) else {
+        return Err(Error::InvalidModel("n-gram embedding layer without its table".into()));
+    };
+    let data = model.gguf.tensor_data(table)?;
+    let row_bytes = table
+        .ty
+        .byte_size(p.head_dim as u64)
+        .ok_or_else(|| Error::Unsupported(format!("tensor `{}`: rows are not whole blocks", table.name)))?
+        as usize;
+    let mut rows = Vec::with_capacity((tokens.len() - n_past) * p.n_heads());
+    for at in n_past..tokens.len() {
+        ple_rows(p, tokens, at, &mut rows);
+    }
+    // The rows of each token side by side. They are all over a table that may not be in
+    // memory yet: several threads wait for the disk at once.
+    let mut emb = vec![0f32; rows.len() * p.head_dim];
+    rows.par_iter().zip(emb.par_chunks_exact_mut(p.head_dim)).try_for_each(|(&row, out)| {
+        let start = row as usize * row_bytes;
+        quant::dequantize(table.ty, &data[start..start + row_bytes], out)
+    })?;
+    if model.tensors.ple_scale != 1.0 {
+        emb.iter_mut().for_each(|v| *v *= model.tensors.ple_scale);
+    }
+    Ok(emb)
+}
+
 /// Add what the n-gram embeddings of the new tokens say to the residual streams.
 #[allow(clippy::too_many_arguments)]
 fn ple_inject(
@@ -618,30 +663,9 @@ fn ple_inject(
     n: usize,
 ) -> Result<()> {
     let c = &model.config;
-    let (Some(p), Some(table)) = (&c.ple, &model.tensors.ple_table) else {
-        return Err(Error::InvalidModel("n-gram embedding layer without its table".into()));
-    };
+    let emb = ngram_embeddings(model, &tokens[..n_past + n], n_past)?;
+    let p = c.ple.as_ref().expect("the embeddings need it too");
     let (n_embd, n_streams) = (c.n_embd, c.n_streams());
-
-    // Gather the rows of each token side by side.
-    let data = model.gguf.tensor_data(table)?;
-    let row_bytes = table
-        .ty
-        .byte_size(p.head_dim as u64)
-        .ok_or_else(|| Error::Unsupported(format!("tensor `{}`: rows are not whole blocks", table.name)))?
-        as usize;
-    let mut rows = Vec::with_capacity(n * p.n_heads());
-    for i in 0..n {
-        ple_rows(p, tokens, n_past + i, &mut rows);
-    }
-    let mut emb = vec![0f32; rows.len() * p.head_dim];
-    for (&row, out) in rows.iter().zip(emb.chunks_exact_mut(p.head_dim)) {
-        let start = row as usize * row_bytes;
-        quant::dequantize(table.ty, &data[start..start + row_bytes], out)?;
-    }
-    if model.tensors.ple_scale != 1.0 {
-        emb.iter_mut().for_each(|v| *v *= model.tensors.ple_scale);
-    }
 
     // How much each stream takes of the embedding's value depends on how well the
     // embedding's key matches what the stream holds.
@@ -692,6 +716,8 @@ impl CpuBackend {
         let (n_embd, n_streams) = (c.n_embd, c.n_streams());
         self.tokens.truncate(n_past);
         self.tokens.extend_from_slice(tokens);
+        self.leads.truncate(n_past);
+        self.leads.resize(n_past + n, f32::INFINITY);
 
         // Every residual stream starts as the token embedding.
         let embd = ops::embed(model, &model.tensors.token_embd, tokens)?;
@@ -733,7 +759,7 @@ impl CpuBackend {
 
             // Feed-forward.
             let (h, inject) = read_residual(model, &w.ffn_pre, &layer.ffn_pre, &x, n)?;
-            let down = feed_forward(model, w, layer, &h, n)?;
+            let down = feed_forward(model, w, layer, &h, n, &mut self.leads[n_past..])?;
             write_residual(&mut x, &down, inject.as_deref(), n_embd);
         }
 
@@ -755,11 +781,8 @@ impl Backend for CpuBackend {
     }
 
     fn max_branches(&self) -> usize {
-        // Branches share the cached keys and values, and have recurrent states of their
-        // own. Positions chosen for one sequence of tokens, and embeddings of its n-grams,
-        // are not kept per branch.
-        let c = &self.model.config;
-        if c.sparse.is_some() || c.ple.is_some() { 0 } else { MAX_BRANCHES }
+        // Branches share the cached keys and values, and have recurrent states of their own.
+        if self.model.config.can_branch() { MAX_BRANCHES } else { 0 }
     }
 
     fn eval_branches(&mut self, base: usize, tokens: &[BranchToken], n_out: usize) -> Result<Vec<Vec<f32>>> {
@@ -844,13 +867,13 @@ impl Backend for CpuBackend {
     }
 }
 
-fn feed_forward(model: &Model, w: &LayerTensors, layer: &Layer, h: &[f32], n: usize) -> Result<Vec<f32>> {
+fn feed_forward(model: &Model, w: &LayerTensors, layer: &Layer, h: &[f32], n: usize, leads: &mut [f32]) -> Result<Vec<f32>> {
     match &w.ffn {
         Ffn::Dense { proj, down } => {
             let n_ff = model.config.n_ff;
             let up = ops::linear_parts(model, &proj.parts(), 2 * n_ff, h, n)?;
             ops::linear_layer(model, down, &ops::swiglu(&up, n_ff), n)
         }
-        Ffn::Moe(t) => moe_ffn(model, t, layer.shared_gate.as_deref(), h, n),
+        Ffn::Moe(t) => moe_ffn(model, t, layer.shared_gate.as_deref(), h, n, leads),
     }
 }
