@@ -195,7 +195,7 @@ fn function_tag_call<'a>(
     }
     let mut arguments = serde_json::Map::new();
     loop {
-        rest = rest.trim_start();
+        rest = skip_stray(rest);
         if let Some(after) = rest.strip_prefix("</function>") {
             let call = ToolCall {
                 id: String::new(),
@@ -347,6 +347,21 @@ const PARAMETER: &str = "<parameter=";
 const END_PARAMETER: &str = "</parameter>";
 const END_FUNCTION: &str = "</function>";
 
+/// Tags small models leave between a call's parameters, mostly in calls that have none
+/// (`<function=now>\n</parameters>\n</function>`). They carry nothing and are skipped.
+const STRAY: &[&str] = &["<parameters>", "</parameters>", "<parameter>", END_PARAMETER, ">"];
+
+/// `text` without the stray tags and white space it starts with.
+fn skip_stray(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start();
+        match STRAY.iter().find_map(|tag| text.strip_prefix(tag)) {
+            Some(after) => text = after,
+            None => return text,
+        }
+    }
+}
+
 /// A JSON string's text without its quotes. Escaping is done character by character, so
 /// pieces escaped one by one join up to the escaped whole.
 fn escaped(text: &str) -> String {
@@ -422,7 +437,7 @@ impl TagCalls {
                     return;
                 }
                 TagState::Call => {
-                    let trimmed = rest.trim_start();
+                    let trimmed = skip_stray(rest);
                     let skipped = rest.len() - trimmed.len();
                     if trimmed.starts_with(END_FUNCTION) {
                         self.pos += skipped + END_FUNCTION.len();
@@ -460,7 +475,7 @@ impl TagCalls {
                         self.value_start = self.pos;
                         continue;
                     }
-                    if !could_become(trimmed, &[END_FUNCTION, PARAMETER]) {
+                    if !could_become(trimmed, &[END_FUNCTION, PARAMETER]) && !could_become(trimmed, STRAY) {
                         self.state = TagState::Off;
                     }
                     return;
@@ -886,6 +901,29 @@ mod tests {
             let whole: Vec<_> = calls.iter().map(|c| (c.name.clone(), c.arguments.to_string())).collect();
             assert_eq!(joined, whole, "step {step}");
         }
+    }
+
+    #[test]
+    fn stray_tags_in_a_call_are_skipped() {
+        // All but the last as written by Qwen3.5-4B (Q3_K_S).
+        for (stray, arguments) in [
+            ("</parameters>\n", json!({})),
+            ("<parameter>\n\n</parameter>\n", json!({})),
+            (">\n</parameter>\n", json!({})),
+            ("<parameters>\n<parameter=a>\n1\n</parameter>\n</parameters>\n", json!({"a": 1})),
+        ] {
+            let text = format!("<tool_call>\n<function=add>\n{stray}</function>\n</tool_call>");
+            let expected = vec![call("add", arguments.clone())];
+            assert_eq!(parse(&text, &known()), Some((String::new(), expected.clone())), "{text}");
+            for step in [1, 2, 3, 7, 1000] {
+                let (_, joined, end) = stream_deltas(&text, step, &[]);
+                assert_eq!((end.calls, end.unfinished), (expected.clone(), None), "step {step}: {text}");
+                assert_eq!(joined, [("add".to_string(), arguments.to_string())], "step {step}: {text}");
+            }
+        }
+        // Anything with content is still not a call.
+        let text = "<tool_call>\n<function=add>\n<parameter>\n1\n</parameter>\n</function>\n</tool_call>";
+        assert_eq!(parse(text, &known()), None);
     }
 
     #[test]

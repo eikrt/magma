@@ -110,7 +110,11 @@ client that disconnects stops its generation within a few seconds, also mid-call
 
 Reasoning is returned as `reasoning_content`. The prompt of the previous request stays in
 the KV cache of its slot, and `usage.prompt_tokens_details.cached_tokens` reports how much
-was reused. Responses carry llama.cpp's `timings`, with `id_slot` when there are several
+was reused. A prompt that differs from the cached one is read again from where they
+part. Qwen 3.5's recurrent layers can only go back to positions where their state was
+saved, so there the reading resumes from the last saved position before that point: one
+is saved every 256 tokens of a prompt and at its end, and eight are kept per slot, spread
+over the cache. Responses carry llama.cpp's `timings`, with `id_slot` when there are several
 slots, and for a planned answer `parallel_parts`, `parallel_n`, `parallel_ms` and
 `parallel_per_second`: the speed of writing the parts alone, without the outline.
 
