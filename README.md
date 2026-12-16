@@ -227,6 +227,11 @@ checked (see `repair`). The outline is written with guesses at its next tokens, 
 along with each one, which changes only its speed. `MAGMA_PLAN_TRACE=1` prints the time of
 every phase, the steps by width, and why an answer was written without a plan.
 
+It works with every supported architecture, sparse attention and n-gram embeddings included, and
+with remote workers. If a backend cannot write parts side by side, the server says so when it
+starts and writes all answers as usual. A reply that was planned has `parallel_parts` in its
+`timings`.
+
 ## Layout
 
 | Path                   | Contents                                                      |

@@ -11,6 +11,7 @@ use rayon::prelude::*;
 
 use crate::backend::cpu::ops as cpu_ops;
 use crate::backend::cpu::ngram_embeddings;
+use crate::backend::branches::Branches;
 use crate::backend::{Backend, BranchToken, FrontStage, LastStage, MultiBackend, Work, check_branch_args, check_eval_args, new_branches};
 use crate::error::{Error, Result};
 use crate::gguf::{GgmlType, TensorInfo};
@@ -20,7 +21,7 @@ use crate::tokenizer::TokenId;
 
 pub(crate) use device::KernelTimes;
 pub use device::{CommandRunner, Commands, Device, GpuBuffer, GpuOptions, MatmulShape, Placement};
-pub use ops::{BlockChoice, DeltaHeads, Heads, Kernels, MAX_EXPERTS_USED, Rows, Uploader, Weight, Window};
+pub use ops::{BlockChoice, BranchBlocks, DeltaHeads, Heads, Kernels, MAX_EXPERTS_USED, Rows, Uploader, Weight, Window};
 
 /// Tokens evaluated per submission during prompt processing.
 const MAX_BATCH: usize = 32;
@@ -30,6 +31,11 @@ const MAX_DRAFT: usize = 7;
 
 /// Branch tokens whose logits one call returns.
 const MAX_BRANCHES: usize = 16;
+
+/// Blocks of sparse attention per slot beyond those that fill its context: where branches part
+/// in the middle of a block, each of them completes one of its own with the same shared
+/// positions. This is enough for 85 branches (blocks of four, three of them shared, at worst).
+const SPARE_BLOCKS: usize = 64;
 
 /// Tokens whose logits can be read after one submission: any of a batch, which holds the
 /// tokens of several slots, each wanting the logits after a few of its own.
@@ -64,8 +70,8 @@ struct Indexer<B> {
     k_norm: B,
     /// `[n_ctx, dim]` per slot: the key of every position as it was projected.
     keys: B,
-    /// `[n_ctx / block, dim]` per slot: the mean key of every complete block, normalised and
-    /// rotated to the block's first position.
+    /// `[block_rows, dim]` per slot: the mean key of every complete block, normalised and
+    /// rotated to the block's first position. Those of branches follow the shared ones.
     pooled: B,
 }
 
@@ -220,7 +226,8 @@ struct Scratch<B> {
     scores: B,
     /// Host-visible integers: the branch of each of the cached positions of all slots, then
     /// the parent and the position of each token of a batch, then the first positions of the
-    /// blocks that a batch completes.
+    /// blocks that a batch completes, then with sparse attention the branch and the positions
+    /// of every block of all slots (see [`BranchBlocks`]).
     branches: B,
     /// Host-visible logits `[n_vocab]` for up to `MAX_ROWS` tokens (one element without the
     /// output head).
@@ -274,6 +281,20 @@ struct Slot<B> {
     /// The recurrent state of every branch, laid out like the shared one, of which it
     /// started as a copy (or of its parent's). Empty for models without recurrent layers.
     branch_states: Vec<(u32, B)>,
+    /// The sequences of its branches, for sparse attention and n-gram embeddings.
+    branches: Option<Branches>,
+}
+
+/// The blocks of positions that a slot's work completes.
+struct Completed {
+    /// Their numbers.
+    blocks: Range<usize>,
+    /// Where their first positions are listed.
+    starts_at: usize,
+    /// The most complete blocks that one of the tokens sees.
+    most: usize,
+    /// For branches, how many blocks they share.
+    shared: Option<usize>,
 }
 
 /// A slot's work in a step, where it is in the batch.
@@ -318,6 +339,8 @@ pub struct GpuBackend<G: Device> {
     stage: Stage,
     /// Positions per block of sparse attention layers; one without such layers.
     block: usize,
+    /// Rows for blocks per slot.
+    block_rows: usize,
     /// Positions per slot.
     n_ctx: usize,
     device_bytes: u64,
@@ -561,6 +584,7 @@ impl<G: Device> GpuBackend<G> {
         };
 
         let block = index_block(&model).unwrap_or(1);
+        let block_rows = n_ctx / block + SPARE_BLOCKS;
         let mut layers = Vec::with_capacity(tensors.len());
         let mut recurrent_len = 0;
         for l in tensors {
@@ -596,7 +620,7 @@ impl<G: Device> GpuBackend<G> {
                             q_norm: loader.tensor(&i.q_norm, sp.head_dim)?,
                             k_norm: loader.tensor(&i.k_norm, sp.head_dim)?,
                             keys: loader.device(n_slots * n_ctx * sp.head_dim)?,
-                            pooled: loader.device(n_slots * (n_ctx / block) * sp.head_dim)?,
+                            pooled: loader.device(n_slots * block_rows * sp.head_dim)?,
                         }),
                         _ => None,
                     },
@@ -695,10 +719,10 @@ impl<G: Device> GpuBackend<G> {
             ngram_gated: device(ngram_dim)?,
             ngram_conv: device(ngram_dim)?,
             index_q: device(index_dim * index_heads)?,
-            block_scores: device(if index_dim > 0 { n_ctx / block } else { 0 })?,
+            block_scores: device(if index_dim > 0 { block_rows } else { 0 })?,
             block_cuts: device(2 * index_heads.min(1))?,
             scores: device(c.n_head * n_ctx)?,
-            branches: host(n_slots * n_ctx + 3 * b)?,
+            branches: host(n_slots * n_ctx + 3 * b + if index_dim > 0 { n_slots * block_rows * (block + 1) } else { 0 })?,
             logits: host(if stage.head { MAX_ROWS * c.n_vocab } else { 1 })?,
             hidden: host(if stage.head { 1 } else { b * residual })?,
         };
@@ -716,6 +740,7 @@ impl<G: Device> GpuBackend<G> {
                     pending: Some(Restore::Zero),
                 },
                 branch_states: Vec::new(),
+                branches: None,
             });
         }
         let device_bytes = loader.bytes;
@@ -733,6 +758,7 @@ impl<G: Device> GpuBackend<G> {
             model,
             stage,
             block,
+            block_rows,
             n_ctx,
             device_bytes,
             host_time: Default::default(),
@@ -785,11 +811,6 @@ impl<G: Device> GpuBackend<G> {
         if self.model.config.moe.is_some() { 1 } else { G::TOKEN_GROUP }
     }
 
-    /// Branches share the cached keys and values, and have recurrent states of their own.
-    fn branch_limit(&self) -> usize {
-        if self.model.config.can_branch() { MAX_BRANCHES } else { 0 }
-    }
-
     /// Fails if `work` cannot be evaluated as it is.
     fn check_work(&self, w: &Work<'_>) -> Result<()> {
         let slot = self.slots.get(w.slot).ok_or_else(|| {
@@ -801,7 +822,7 @@ impl<G: Device> GpuBackend<G> {
                 if tokens.len() != w.tokens.len() || tokens.iter().zip(w.tokens).any(|(t, &id)| t.token != id) {
                     return Err(Error::InvalidInput("branch tokens that do not match their ids".into()));
                 }
-                check_branch_args(base, tokens, w.n_out, slot.n_past, self.n_ctx, n_vocab, self.branch_limit())
+                check_branch_args(base, tokens, w.n_out, slot.n_past, self.n_ctx, n_vocab, MAX_BRANCHES)
             }
             None => {
                 check_eval_args(w.tokens, slot.n_past, self.n_ctx, n_vocab)?;
@@ -906,27 +927,62 @@ impl<G: Device> GpuBackend<G> {
         }
         self.scratch.branches.write(positions_at * 4, bytemuck::cast_slice(&positions));
 
-        // The blocks of positions that each item completes, by number, and where their first
-        // positions are listed.
-        let (block, blocks_at) = (self.block, positions_at + MAX_BATCH);
-        let mut completed: Vec<(Range<usize>, usize)> = Vec::with_capacity(groups.len());
+        // What the tokens of branches add to the sequences of these; the slots take that over
+        // once the step is done.
+        let ple = self.model.config.ple.as_ref().filter(|_| self.layers.iter().any(|l| l.ngrams.is_some()));
+        let (block, block_rows) = (self.block, self.block_rows);
+        let mut extended = Vec::with_capacity(groups.len());
+        for g in &groups {
+            extended.push(g.base.zip(g.tokens).map(|(base, tokens)| {
+                let slot = &self.slots[g.slot];
+                let known = slot.branches.as_ref().filter(|b| b.base == base && g.n_past > base);
+                let shared = || &slot.tokens[..base.min(slot.tokens.len())];
+                let mut branches = known.cloned().unwrap_or_else(|| Branches::new(base, shared(), block, ple.map_or(0, |p| p.ngram)));
+                let added = branches.extend(tokens, g.n_past);
+                (branches, added)
+            }));
+        }
+
+        // The blocks of positions that each item completes.
+        let blocks_at = positions_at + MAX_BATCH;
+        let rows_at = |slot: usize| blocks_at + MAX_BATCH + slot * block_rows * (block + 1);
+        let mut completed: Vec<Completed> = Vec::with_capacity(groups.len());
         if self.index_rope.is_some() {
             let mut starts: Vec<u32> = Vec::new();
-            for g in &groups {
-                let blocks = g.n_past / block..(g.n_past + g.count) / block;
-                completed.push((blocks.clone(), blocks_at + starts.len()));
-                starts.extend(blocks.map(|b| (b * block) as u32));
+            for (g, extended) in groups.iter().zip(&extended) {
+                let starts_at = blocks_at + starts.len();
+                completed.push(match extended {
+                    None => {
+                        let blocks = g.n_past / block..(g.n_past + g.count) / block;
+                        starts.extend(blocks.clone().map(|b| (b * block) as u32));
+                        Completed { starts_at, most: blocks.end, blocks, shared: None }
+                    }
+                    Some((branches, added)) => {
+                        let blocks = branches.n_blocks - added.blocks.len()..branches.n_blocks;
+                        if blocks.end > block_rows {
+                            return Err(Error::InvalidInput(format!("too many branches from position {}", branches.base)));
+                        }
+                        starts.extend(added.blocks.iter().map(|b| b.first as u32));
+                        let rows: Vec<u32> = added.blocks.iter().flat_map(|b| [&[b.branch], &b.members[..]].concat()).collect();
+                        let at = rows_at(g.slot) + blocks.start * (block + 1);
+                        self.scratch.branches.write(at * 4, bytemuck::cast_slice(&rows));
+                        Completed { starts_at, most: added.most_blocks, blocks, shared: Some(branches.shared_blocks()) }
+                    }
+                });
             }
             self.scratch.branches.write(blocks_at * 4, bytemuck::cast_slice(&starts));
         }
 
-        if let Some(p) = self.model.config.ple.as_ref().filter(|_| self.layers.iter().any(|l| l.ngrams.is_some())) {
+        if let Some(p) = ple {
             let started = std::time::Instant::now();
-            for (g, w) in groups.iter().zip(work) {
+            for ((g, w), extended) in groups.iter().zip(work).zip(&extended) {
                 let tokens = &mut self.slots[g.slot].tokens;
                 tokens.truncate(g.n_past);
                 tokens.extend_from_slice(w.tokens);
-                let rows = ngram_embeddings(&self.model, tokens, g.n_past)?;
+                let rows = match extended {
+                    None => ngram_embeddings(&self.model, (g.n_past..tokens.len()).map(|at| &tokens[..=at]))?,
+                    Some((_, added)) => ngram_embeddings(&self.model, added.windows.iter().map(Vec::as_slice))?,
+                };
                 self.scratch.ngrams.write_f32(g.first * p.width(), &rows);
             }
             self.host_time[0] += started.elapsed();
@@ -1100,30 +1156,42 @@ impl<G: Device> GpuBackend<G> {
                     } => {
                         // Which earlier blocks of positions each token reads, for the slots
                         // that have more of them than a token may.
-                        let choice = c.sparse.as_ref().map(|sp| BlockChoice {
+                        let choice = |g: &Group<'_>, done: &Completed, budget: usize| BlockChoice {
                             scores: &s.block_scores,
                             cuts: &s.block_cuts,
-                            stride: n_ctx / block,
+                            stride: block_rows,
                             members: block,
-                            budget: sp.top_k / block,
-                        });
-                        if let (Some(ix), Some(sp), Some(table), Some(choice)) = (indexer, &c.sparse, index_rope, &choice) {
+                            budget,
+                            branches: done.shared.map(|n_shared| BranchBlocks {
+                                table: &s.branches,
+                                rows_at: rows_at(g.slot),
+                                own_at: g.start + g.n_past,
+                                parents_at,
+                                n_shared,
+                                n_blocks: done.blocks.end,
+                            }),
+                        };
+                        if let (Some(ix), Some(sp), Some(table)) = (indexer, &c.sparse, index_rope) {
                             let dim = sp.head_dim;
-                            for (g, (blocks, starts_at)) in groups.iter().zip(&completed) {
+                            for (g, done) in groups.iter().zip(&completed) {
+                                let (blocks, choice) = (&done.blocks, choice(g, done, sp.top_k / block));
                                 let input = from(h, g.first);
                                 linear(&ix.k_proj, input, Rows::new(&ix.keys, (g.start + g.n_past) * dim, dim), g.count, false);
-                                let slot_blocks = g.slot * (n_ctx / block);
+                                let slot_blocks = g.slot * block_rows;
                                 if !blocks.is_empty() {
                                     let count = blocks.len();
                                     let normed = Rows::new(&s.normed, 0, dim);
-                                    k.pool(rec, &ix.keys, g.start + blocks.start * block, block, &s.qkv, dim, count);
+                                    match &choice.branches {
+                                        None => k.pool(rec, &ix.keys, g.start + blocks.start * block, block, &s.qkv, dim, count),
+                                        Some(listed) => k.pool_listed(rec, &ix.keys, g.start, block, listed, blocks.start, &s.qkv, dim, count),
+                                    }
                                     let mean = Rows::new(&s.qkv, 0, dim);
                                     k.norm_groups(rec, mean, dim, Some(&ix.k_norm), normed, dim, 1, count, c.norm_eps);
                                     let to = Rows::new(&ix.pooled, (slot_blocks + blocks.start) * dim, dim);
-                                    let starts = Some((&s.branches, *starts_at));
+                                    let starts = Some((&s.branches, done.starts_at));
                                     k.rope_at(rec, normed, table, to, 1, dim, c.rope.n_rot, RopeKind::Neox, 0, starts, count);
                                 }
-                                if blocks.end > choice.budget {
+                                if done.most > choice.budget {
                                     let width = sp.n_head * dim;
                                     let (raw, normed) = (Rows::new(&s.qkv, 0, width), Rows::new(&s.normed, 0, width));
                                     linear(&ix.q_proj, input, raw, g.count, false);
@@ -1134,7 +1202,7 @@ impl<G: Device> GpuBackend<G> {
                                         t_off: g.first,
                                         kv_off: slot_blocks,
                                     };
-                                    k.choose_blocks(rec, &s.index_q, &ix.pooled, choice, sp.n_head, dim, g.n_past, g.count, window);
+                                    k.choose_blocks(rec, &s.index_q, &ix.pooled, &choice, sp.n_head, dim, g.n_past, g.count, window);
                                 }
                             }
                         }
@@ -1168,14 +1236,17 @@ impl<G: Device> GpuBackend<G> {
                             let cached = Rows::new(values, (g.start + g.n_past) * kv_dim, kv_dim);
                             k.rope(rec, from(value, g.first), rope_table, cached, c.n_head_kv, head_dim, 0, kind, 0, g.count);
                         }
-                        for g in &groups {
+                        for (i, g) in groups.iter().enumerate() {
                             let window = Window {
                                 t_off: g.first,
                                 kv_off: g.start,
                             };
-                            let chosen = choice.as_ref().filter(|c| indexer.is_some() && (g.n_past + g.count) / block > c.budget);
+                            let chosen = match (indexer, &c.sparse) {
+                                (Some(_), Some(sp)) if completed[i].most > sp.top_k / block => Some(choice(g, &completed[i], sp.top_k / block)),
+                                _ => None,
+                            };
                             let masked = g.base.map(|base| (&s.branches, base, parents_at));
-                            k.attention_from(rec, &s.q, keys, values, &s.scores, n_ctx, &s.attn, heads, g.n_past, g.count, window, masked, chosen);
+                            k.attention_from(rec, &s.q, keys, values, &s.scores, n_ctx, &s.attn, heads, g.n_past, g.count, window, masked, chosen.as_ref());
                         }
                         let attn = Rows::new(&s.attn, 0, q_dim);
                         if *gated {
@@ -1285,10 +1356,11 @@ impl<G: Device> GpuBackend<G> {
             linear(output, h, Rows::new(&s.logits, 0, c.n_vocab), n_rows, false);
         })?;
 
-        for g in &groups {
+        for (g, extended) in groups.iter().zip(extended) {
             let slot = &mut self.slots[g.slot];
             slot.recurrent.pending = None;
             slot.n_past += g.count;
+            slot.branches = extended.map(|(branches, _)| branches);
         }
         Ok(())
     }
@@ -1311,6 +1383,7 @@ impl<G: Device> GpuBackend<G> {
             return;
         }
         slot.branch_states.clear();
+        slot.branches = None;
         if !recurrent_model {
             slot.n_past = n;
             return;
@@ -1453,7 +1526,7 @@ impl<G: Device> Backend for GpuBackend<G> {
     }
 
     fn max_branches(&self) -> usize {
-        self.branch_limit()
+        MAX_BRANCHES
     }
 
     fn eval_branches(&mut self, base: usize, tokens: &[BranchToken], n_out: usize) -> Result<Vec<Vec<f32>>> {
@@ -1528,7 +1601,7 @@ impl<G: Device> MultiBackend for GpuBackend<G> {
     }
 
     fn max_branches(&self) -> usize {
-        self.branch_limit()
+        MAX_BRANCHES
     }
 
     fn keeps_checkpoints(&self) -> bool {
@@ -1550,6 +1623,9 @@ impl<G: Device> MultiBackend for GpuBackend<G> {
     fn forget_branches(&mut self, slot: usize, branches: &[u32]) {
         if let Some(slot) = self.slots.get_mut(slot) {
             slot.branch_states.retain(|(branch, _)| !branches.contains(branch));
+            if let Some(known) = &mut slot.branches {
+                known.forget(branches);
+            }
         }
     }
 

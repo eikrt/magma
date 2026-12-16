@@ -1,14 +1,18 @@
 #version 460
-// The mean key of each of some consecutive blocks of `members` positions.
+// The mean key of each of some blocks of `members` positions: consecutive ones, or those that
+// a list names.
 layout(local_size_x = 64) in;
 
 layout(set = 0, binding = 0) readonly buffer Keys { float keys[]; };  // [position][dim]
 layout(set = 0, binding = 1) writeonly buffer Output { float y[]; }; // [block][dim]
+layout(set = 0, binding = 2) readonly buffer List { uint list[]; };
 
 layout(push_constant) uniform Params {
     uint dim;
     uint members;
-    uint first; // row of the first member of block 0
+    uint first; // row of the first member of block 0, or of position 0 with a list
+    uint listed_at; // if not zero, where LIST has the members of block 0; every block takes
+                    // `members + 1` integers, of which the last is not read
 } pc;
 
 void main() {
@@ -19,7 +23,8 @@ void main() {
     }
     float sum = 0.0;
     for (uint m = 0u; m < pc.members; m++) {
-        sum += keys[(pc.first + b * pc.members + m) * pc.dim + e];
+        const uint p = pc.listed_at > 0u ? list[pc.listed_at + b * (pc.members + 1u) + m] : b * pc.members + m;
+        sum += keys[(pc.first + p) * pc.dim + e];
     }
     y[b * pc.dim + e] = sum / float(pc.members);
 }

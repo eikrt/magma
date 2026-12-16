@@ -1,6 +1,7 @@
 //! Execution backends. A backend owns the KV cache for one sequence and evaluates tokens;
 //! a [`MultiBackend`] owns several.
 
+mod branches;
 pub mod cpu;
 pub mod gpu;
 #[cfg(target_os = "macos")]

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use half::{bf16, f16};
 use magma::backend::cpu::ops;
 use magma::backend::gpu::{
-    BlockChoice, CommandRunner, Commands, DeltaHeads, Device, GpuOptions, Heads, Kernels, Placement, Rows, Uploader, Weight,
+    BlockChoice, BranchBlocks, CommandRunner, Commands, DeltaHeads, Device, GpuOptions, Heads, Kernels, Placement, Rows, Uploader, Weight,
     Window, rope_table,
 };
 use magma::gguf::GgmlType;
@@ -945,6 +945,7 @@ fn sparse_attention_matches_cpu() {
             stride,
             members,
             budget,
+            branches: None,
         };
         ctx.runner
             .run(|rec| {
@@ -979,6 +980,141 @@ fn sparse_attention_matches_cpu() {
         let got = ctx.download(&out, (t_off + n_tok) * q_dim);
         let what = format!("sparse attention {budget} blocks of {members}, past={n_past} new={n_tok} equal={equal}");
         assert_close(&got[t_off * q_dim..], &want, 2e-5, &what);
+    }
+    ctx.finish();
+}
+
+#[test]
+fn sparse_attention_of_branches_matches_cpu() {
+    let Some(mut ctx) = Ctx::new() else { return };
+    let mut rng = Rng(707);
+    let (n_index, index_dim) = (2, 12);
+    let heads = Heads {
+        n_head: 4,
+        n_head_kv: 2,
+        head_dim: 32,
+    };
+    let (q_dim, kv_dim) = (4 * 32, 2 * 32);
+    // (positions per block, blocks to read, shared positions)
+    for (members, budget, base) in [(4, 3, 22), (4, 9, 24), (3, 1, 100), (4, 100, 41)] {
+        // Branches 1 to 3 take turns, in steps that the first one has two tokens of; then 4
+        // continues 1. The last step is the one that is evaluated.
+        let mut steps: Vec<Vec<(u32, u32)>> = vec![vec![(1, 0), (2, 0), (1, 0), (3, 0)]; 5];
+        steps.push(vec![(2, 0), (4, 1), (3, 0), (4, 1), (4, 1), (4, 1), (2, 0)]);
+        let new = steps.last().unwrap().clone();
+        let owners: Vec<(u32, u32)> = steps.concat();
+        let n_pos = base + owners.len();
+        let (n_tok, n_past) = (new.len(), n_pos - new.len());
+        let (t_off, slot_start, slot_block) = (2, 5, 3);
+
+        // The sequence that ends at each position after the shared ones.
+        let sequence = |at: usize| -> Vec<usize> {
+            let (own, parent) = owners[at - base];
+            let seen = |p: &usize| owners[*p - base].0 == own || parent != 0 && owners[*p - base].0 == parent;
+            (0..base).chain((base..=at).filter(seen)).collect()
+        };
+        let n_shared = base / members;
+        let mut blocks: Vec<(u32, Vec<usize>)> = (0..n_shared).map(|b| (0, (b * members..(b + 1) * members).collect())).collect();
+        for at in base..n_pos {
+            let s = sequence(at);
+            if s.len() % members == 0 {
+                blocks.push((owners[at - base].0, s[s.len() - members..].to_vec()));
+            }
+        }
+        let n_blocks = blocks.len();
+
+        // The table: the branch of every position, the parents, and the rows of the blocks.
+        let parents_at = slot_start + n_pos;
+        let rows_at = parents_at + t_off + n_tok;
+        let mut table = vec![99u32; rows_at];
+        for (p, &(own, _)) in owners.iter().enumerate() {
+            table[slot_start + base + p] = own;
+        }
+        for (t, &(_, parent)) in new.iter().enumerate() {
+            table[parents_at + t_off + t] = parent;
+        }
+        for (branch, positions) in &blocks {
+            table.push(*branch);
+            table.extend(positions.iter().map(|&p| p as u32));
+        }
+        let table: Vec<f32> = table.into_iter().map(f32::from_bits).collect();
+
+        let index_q = rng.vec((t_off + n_tok) * n_index * index_dim);
+        let index_k = rng.vec((slot_block + n_blocks) * index_dim);
+        let q = rng.vec((t_off + n_tok) * q_dim);
+        let (k, v) = (rng.vec((slot_start + n_pos) * kv_dim), rng.vec((slot_start + n_pos) * kv_dim));
+        let [iq, ik, qb, kb, vb, tb] = [&index_q, &index_k, &q, &k, &v, &table].map(|d| ctx.upload(d));
+        let (stride, s_stride) = (n_blocks + 2, n_pos + 1);
+        let scores = ctx.device((t_off + n_tok) * 4 * s_stride);
+        let (block_scores, cuts) = (ctx.device((t_off + n_tok) * stride), ctx.device((t_off + n_tok) * 2));
+        let out = ctx.device((t_off + n_tok) * q_dim);
+        let means = ctx.device((n_blocks - n_shared) * kv_dim);
+        let listed = || BranchBlocks {
+            table: &tb,
+            rows_at,
+            own_at: slot_start + n_past,
+            parents_at,
+            n_shared,
+            n_blocks,
+        };
+        let choice = BlockChoice {
+            scores: &block_scores,
+            cuts: &cuts,
+            stride,
+            members,
+            budget,
+            branches: Some(listed()),
+        };
+        ctx.runner
+            .run(|rec| {
+                let kernels = &ctx.kernels;
+                // Any rows will do for keys.
+                kernels.pool_listed(rec, &kb, slot_start, members, &listed(), n_shared, &means, kv_dim, n_blocks - n_shared);
+                let window = Window {
+                    t_off,
+                    kv_off: slot_block,
+                };
+                kernels.choose_blocks(rec, &iq, &ik, &choice, n_index, index_dim, n_past, n_tok, window);
+                let window = Window {
+                    t_off,
+                    kv_off: slot_start,
+                };
+                let branches = Some((&tb, base, parents_at));
+                kernels.attention_from(rec, &qb, &kb, &vb, &scores, s_stride, &out, heads, n_past, n_tok, window, branches, Some(&choice));
+            })
+            .unwrap();
+
+        let (k, v) = (&k[slot_start * kv_dim..], &v[slot_start * kv_dim..]);
+        let what = format!("{budget} blocks of {members} after {base} shared positions");
+        let mean = |at: usize| {
+            let row = &blocks[n_shared + at / kv_dim].1;
+            row.iter().map(|&p| k[p * kv_dim + at % kv_dim]).sum::<f32>() / members as f32
+        };
+        let want: Vec<f32> = (0..(n_blocks - n_shared) * kv_dim).map(mean).collect();
+        assert_close(&ctx.download(&means, want.len()), &want, 1e-5, &format!("pool, {what}"));
+
+        let visible: Vec<Vec<u32>> = (0..n_tok)
+            .map(|t| {
+                let seen = sequence(n_past + t);
+                let score = |b: usize| -> f32 {
+                    let key = &index_k[(slot_block + b) * index_dim..][..index_dim];
+                    let queries = index_q[(t_off + t) * n_index * index_dim..].chunks_exact(index_dim).take(n_index);
+                    queries.map(|q| ops::dot(q, key).max(0.0)).sum()
+                };
+                // Those that end in the token's own sequence.
+                let mut order: Vec<usize> = (0..n_blocks).filter(|&b| blocks[b].1.iter().all(|p| seen.contains(p))).collect();
+                assert_eq!(order.len(), seen.len() / members);
+                order.sort_by(|&a, &b| score(b).total_cmp(&score(a)).then(a.cmp(&b)));
+                order.truncate(budget);
+                let chosen = order.iter().flat_map(|&b| blocks[b].1.iter().copied());
+                let mut all: Vec<u32> = chosen.chain(seen[seen.len() / members * members..].iter().copied()).map(|p| p as u32).collect();
+                all.sort();
+                all
+            })
+            .collect();
+        let want = ops::attention_over(&q[t_off * q_dim..], k, v, n_past, 4, 2, 32, Some(&visible));
+        let got = ctx.download(&out, (t_off + n_tok) * q_dim);
+        assert_close(&got[t_off * q_dim..], &want, 2e-5, &format!("sparse attention of branches, {what}"));
     }
     ctx.finish();
 }

@@ -204,12 +204,6 @@ impl ModelConfig {
         self.n_streams() * self.n_embd
     }
 
-    /// Whether a backend can evaluate branches that share a prefix. The positions chosen for
-    /// one sequence of tokens, and the embeddings of its n-grams, are not kept per branch.
-    pub fn can_branch(&self) -> bool {
-        self.sparse.is_none() && self.ple.is_none()
-    }
-
     /// Whether some layers carry state that cannot be rewound position by position.
     pub fn is_recurrent(&self) -> bool {
         self.delta.is_some()

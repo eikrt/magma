@@ -13,7 +13,7 @@ use crate::error::{Error, Result};
 use crate::tokenizer::TokenId;
 
 /// Both ends must speak the same version.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 const MAGIC: &[u8] = b"magma-rpc";
 /// Longer frames are refused. The longest hold the header of a model file.
 const MAX_FRAME: usize = 256 << 20;

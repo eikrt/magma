@@ -99,12 +99,13 @@ pub struct Engine {
     /// Kept until the workers have stopped.
     batcher: Option<Batcher>,
     n_ctx: usize,
+    max_branches: usize,
 }
 
 impl Engine {
     /// One slot on `backend`.
     pub fn new(tokenizer: Arc<Tokenizer>, backend: Box<dyn Backend>) -> std::io::Result<Self> {
-        let n_ctx = backend.n_ctx();
+        let (n_ctx, max_branches) = (backend.n_ctx(), backend.max_branches());
         let shared = Self::shared(1);
         let worker = spawn_worker(0, Session::new(backend), None, tokenizer, shared.clone())?;
         Ok(Self {
@@ -112,12 +113,13 @@ impl Engine {
             workers: vec![worker],
             batcher: None,
             n_ctx,
+            max_branches,
         })
     }
 
     /// A slot for every sequence of `backend`, evaluated together.
     pub fn with_slots(tokenizer: Arc<Tokenizer>, backend: Box<dyn MultiBackend>) -> std::io::Result<Self> {
-        let n_ctx = backend.n_ctx();
+        let (n_ctx, max_branches) = (backend.n_ctx(), backend.max_branches());
         let (batcher, handles) = batch::start(backend)?;
         let shared = Self::shared(handles.len());
         let mut workers = Vec::new();
@@ -132,6 +134,7 @@ impl Engine {
             workers,
             batcher: Some(batcher),
             n_ctx,
+            max_branches,
         })
     }
 
@@ -151,6 +154,12 @@ impl Engine {
     /// Positions per slot.
     pub fn n_ctx(&self) -> usize {
         self.n_ctx
+    }
+
+    /// The most parts of an answer that can be written side by side; planned parallel
+    /// decoding needs two.
+    pub fn max_branches(&self) -> usize {
+        self.max_branches
     }
 
     pub fn n_slots(&self) -> usize {

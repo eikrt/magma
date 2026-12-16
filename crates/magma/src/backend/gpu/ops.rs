@@ -226,6 +226,7 @@ struct PoolParams {
     dim: u32,
     members: u32,
     first: u32,
+    listed_at: u32,
 }
 
 #[repr(C)]
@@ -237,6 +238,12 @@ struct BlockScoresParams {
     n_blocks: u32,
     t_off: u32,
     b_off: u32,
+    base_blocks: u32,
+    rows_at: u32,
+    members: u32,
+    n_past: u32,
+    own_at: u32,
+    parents_at: u32,
 }
 
 #[repr(C)]
@@ -247,6 +254,7 @@ struct BlockCutParams {
     n_past: u32,
     budget: u32,
     t_off: u32,
+    n_blocks: u32,
 }
 
 #[repr(C)]
@@ -258,6 +266,9 @@ struct HideBlocksParams {
     members: u32,
     n_past: u32,
     t_off: u32,
+    n_blocks: u32,
+    base_blocks: u32,
+    rows_at: u32,
 }
 
 #[repr(C)]
@@ -466,6 +477,24 @@ pub struct BlockChoice<'a, B> {
     pub members: usize,
     /// Blocks that a token attends to at most.
     pub budget: usize,
+    /// For the tokens of branches.
+    pub branches: Option<BranchBlocks<'a, B>>,
+}
+
+/// The blocks of branches. Those complete before the branches part come first, and then those
+/// of all branches in the order they were completed.
+pub struct BranchBlocks<'a, B> {
+    /// Integers: what the other fields give the places of.
+    pub table: &'a B,
+    /// `members + 1` for every block from this index on: its branch, and the positions of its
+    /// members. Those of the shared blocks are not read.
+    pub rows_at: usize,
+    /// The branch of every new token.
+    pub own_at: usize,
+    /// The parent of every row of tokens, as in [`Kernels::attention_from`].
+    pub parents_at: usize,
+    pub n_shared: usize,
+    pub n_blocks: usize,
 }
 
 /// Attention geometry.
@@ -577,10 +606,10 @@ impl<G: Device> Kernels<G> {
             write_streams: kernel("write_streams", 3, size_of::<WriteStreamsParams>())?,
             match_gate: kernel("match_gate", 4, size_of::<MatchGateParams>())?,
             add: kernel("add", 2, size_of::<AddParams>())?,
-            pool: kernel("pool", 2, size_of::<PoolParams>())?,
-            block_scores: kernel("block_scores", 3, size_of::<BlockScoresParams>())?,
+            pool: kernel("pool", 3, size_of::<PoolParams>())?,
+            block_scores: kernel("block_scores", 4, size_of::<BlockScoresParams>())?,
             block_cut: kernel("block_cut", 2, size_of::<BlockCutParams>())?,
-            hide_blocks: kernel("hide_blocks", 3, size_of::<HideBlocksParams>())?,
+            hide_blocks: kernel("hide_blocks", 4, size_of::<HideBlocksParams>())?,
         })
     }
 
@@ -826,7 +855,8 @@ impl<G: Device> Kernels<G> {
             [(n_pos as u32).div_ceil(64), n_head as u32, tok_groups],
         );
         if let Some(b) = blocks {
-            assert!(b.stride >= n_pos / b.members, "block score stride smaller than the visible blocks");
+            let n_blocks = b.branches.as_ref().map_or(n_pos / b.members, |br| br.n_blocks);
+            assert!(b.stride >= n_blocks, "block score stride smaller than the visible blocks");
             assert!(elems(b.scores) >= rows * b.stride && elems(b.cuts) >= rows * 2, "block choice too small");
             let params = HideBlocksParams {
                 n_head: n_head as u32,
@@ -835,9 +865,14 @@ impl<G: Device> Kernels<G> {
                 members: b.members as u32,
                 n_past: n_past as u32,
                 t_off: t_off as u32,
+                n_blocks: b.branches.as_ref().map_or(0, |br| br.n_blocks as u32),
+                base_blocks: b.branches.as_ref().map_or(0, |br| br.n_shared as u32),
+                rows_at: b.branches.as_ref().map_or(0, |br| br.rows_at as u32),
             };
-            let groups = [(n_pos as u32).div_ceil(64), n_head as u32, n_tok as u32];
-            rec.dispatch(&self.hide_blocks, &[scores, b.scores, b.cuts], &params, groups);
+            let groups = [((n_blocks * b.members) as u32).div_ceil(64), n_head as u32, n_tok as u32];
+            // Without branches the last binding is not read.
+            let table = b.branches.as_ref().map_or(b.cuts, |br| br.table);
+            rec.dispatch(&self.hide_blocks, &[scores, b.scores, b.cuts, table], &params, groups);
         }
         let params = AttnSoftmaxParams {
             n_head: n_head as u32,
@@ -1328,8 +1363,38 @@ impl<G: Device> Kernels<G> {
             dim: dim as u32,
             members: members as u32,
             first: first as u32,
+            listed_at: 0,
         };
-        rec.dispatch(&self.pool, &[keys, y], &params, [(dim as u32).div_ceil(64), n_blocks as u32, 1]);
+        // Without a list the last binding is not read.
+        rec.dispatch(&self.pool, &[keys, y, keys], &params, [(dim as u32).div_ceil(64), n_blocks as u32, 1]);
+    }
+
+    /// [`Kernels::pool`] for the blocks of branches (see [`BranchBlocks`]) from number `block`
+    /// on, whose positions are the rows of `keys` from `first`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pool_listed(
+        &self,
+        rec: &G::Recorder<'_>,
+        keys: &G::Buffer,
+        first: usize,
+        members: usize,
+        blocks: &BranchBlocks<'_, G::Buffer>,
+        block: usize,
+        y: &G::Buffer,
+        dim: usize,
+        n_blocks: usize,
+    ) {
+        Rows::new(y, 0, dim).check(n_blocks, dim, "pool output");
+        // After the number of the branch.
+        let listed_at = blocks.rows_at + block * (members + 1) + 1;
+        assert!(blocks.table.size() as usize / 4 >= listed_at + n_blocks * (members + 1) - 1, "pool: the list is too short");
+        let params = PoolParams {
+            dim: dim as u32,
+            members: members as u32,
+            first: first as u32,
+            listed_at: listed_at as u32,
+        };
+        rec.dispatch(&self.pool, &[keys, y, blocks.table], &params, [(dim as u32).div_ceil(64), n_blocks as u32, 1]);
     }
 
     /// Score the complete blocks for the `n_tok` tokens at positions `n_past..` and choose
@@ -1338,6 +1403,9 @@ impl<G: Device> Kernels<G> {
     /// * `q`: `[token, n_head, dim]`, of which the tokens are the rows from `window.t_off`
     ///   (also in `to`)
     /// * `keys`: `[block, dim]`, of which the blocks are the rows from `window.kv_off`
+    ///
+    /// The tokens of branches (`to.branches`) choose from the shared blocks and those of their
+    /// own branch and its parent.
     #[allow(clippy::too_many_arguments)]
     pub fn choose_blocks(
         &self,
@@ -1351,7 +1419,9 @@ impl<G: Device> Kernels<G> {
         n_tok: usize,
         window: Window,
     ) {
-        let n_blocks = (n_past + n_tok) / to.members;
+        let branches = to.branches.as_ref();
+        let n_blocks = branches.map_or((n_past + n_tok) / to.members, |br| br.n_blocks);
+        assert!(branches.is_none_or(|br| br.rows_at > 0), "choose_blocks: blocks at the start of the table");
         let rows = window.t_off + n_tok;
         let elems = |b: &G::Buffer| b.size() as usize / 4;
         assert!(dim % 4 == 0 && to.budget > 0 && to.stride >= n_blocks, "choose_blocks: invalid geometry");
@@ -1365,15 +1435,24 @@ impl<G: Device> Kernels<G> {
             n_blocks: n_blocks as u32,
             t_off: window.t_off as u32,
             b_off: window.kv_off as u32,
+            base_blocks: branches.map_or(0, |br| br.n_shared as u32),
+            rows_at: branches.map_or(0, |br| br.rows_at as u32),
+            members: to.members as u32,
+            n_past: n_past as u32,
+            own_at: branches.map_or(0, |br| br.own_at as u32),
+            parents_at: branches.map_or(0, |br| br.parents_at as u32),
         };
         let groups = [(n_blocks as u32).div_ceil(64), n_tok as u32, 1];
-        rec.dispatch(&self.block_scores, &[q, keys, to.scores], &params, groups);
+        // Without branches the last binding is not read.
+        let table = branches.map_or(q, |br| br.table);
+        rec.dispatch(&self.block_scores, &[q, keys, to.scores, table], &params, groups);
         let params = BlockCutParams {
             s_stride: to.stride as u32,
             members: to.members as u32,
             n_past: n_past as u32,
             budget: to.budget as u32,
             t_off: window.t_off as u32,
+            n_blocks: branches.map_or(0, |br| br.n_blocks as u32),
         };
         rec.dispatch(&self.block_cut, &[to.scores, to.cuts], &params, [n_tok as u32, 1, 1]);
     }

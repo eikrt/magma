@@ -1,11 +1,18 @@
 #version 460
 // The score of every block for every token: the sum over the heads of what each finds
 // relevant in it, max(query . key, 0).
+//
+// With branches (rows_at > 0) the blocks from `base_blocks` on are theirs, in the order they
+// were completed. BRANCH then holds, for block `b` at `rows_at + b * (members + 1)`, its branch
+// and the positions of its members; from `own_at` the branch and from `parents_at + t_off` the
+// parent of every token. A token does not see the blocks of other branches, nor those that a
+// later token completes: their score is the integer -1, less than any other.
 layout(local_size_x = 64) in;
 
 layout(set = 0, binding = 0) readonly buffer Queries { vec4 q[]; }; // [tok][n_head][dim]
 layout(set = 0, binding = 1) readonly buffer Keys { vec4 keys[]; }; // [block][dim]
-layout(set = 0, binding = 2) writeonly buffer Scores { float s[]; };
+layout(set = 0, binding = 2) writeonly buffer Scores { int s[]; }; // the bits of floats
+layout(set = 0, binding = 3) readonly buffer Branches { uint branch[]; };
 
 layout(push_constant) uniform Params {
     uint n_head;
@@ -14,6 +21,12 @@ layout(push_constant) uniform Params {
     uint n_blocks;
     uint t_off;    // row of Q and S of token 0
     uint b_off;    // row of KEYS of block 0
+    uint base_blocks;
+    uint rows_at;
+    uint members;
+    uint n_past;
+    uint own_at;
+    uint parents_at;
 } pc;
 
 void main() {
@@ -23,6 +36,15 @@ void main() {
     }
     const uint d4 = pc.dim / 4u;
     const uint tok = pc.t_off + gl_GlobalInvocationID.y;
+    if (pc.rows_at > 0u && b >= pc.base_blocks) {
+        const uint row = pc.rows_at + b * (pc.members + 1u);
+        const uint owner = branch[row];
+        const bool seen = owner == branch[pc.own_at + gl_GlobalInvocationID.y] || owner == branch[pc.parents_at + tok];
+        if (!seen || branch[row + pc.members] > pc.n_past + gl_GlobalInvocationID.y) {
+            s[tok * pc.s_stride + b] = -1;
+            return;
+        }
+    }
     const uint key = (pc.b_off + b) * d4;
     float total = 0.0;
     for (uint h = 0u; h < pc.n_head; h++) {
@@ -33,5 +55,5 @@ void main() {
         }
         total += max(dot(acc, vec4(1.0)), 0.0);
     }
-    s[tok * pc.s_stride + b] = total;
+    s[tok * pc.s_stride + b] = floatBitsToInt(total);
 }

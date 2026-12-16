@@ -132,7 +132,9 @@ fn main() -> Result<()> {
     }
     state.parallel = config.parallel.enabled;
     state.parallel_params = config.parallel.params();
-    if state.parallel {
+    if state.parallel && state.engine.max_branches() < 2 {
+        eprintln!("warning: planned parallel decoding is on, but the backend cannot write parts side by side with this model; answers are written as usual");
+    } else if state.parallel {
         eprintln!("planned parallel decoding is on (up to {} parts side by side)", state.parallel_params.max_chunks);
     }
     state.max_tokens = config.generation.max_tokens;

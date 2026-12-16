@@ -2,11 +2,15 @@
 // Take the positions of blocks that are not among a token's best (see block_cut.comp) out of
 // its attention: their scores become so low that the softmax gives them no weight. Tokens see
 // all of the block that is not complete yet.
+//
+// With branches (rows_at > 0) BRANCH holds the positions of the blocks from `base_blocks` on
+// (see block_scores.comp).
 layout(local_size_x = 64) in;
 
 layout(set = 0, binding = 0) buffer Scores { float scores[]; }; // [tok][head][position]
-layout(set = 0, binding = 1) readonly buffer BlockScores { uint s[]; };
+layout(set = 0, binding = 1) readonly buffer BlockScores { int s[]; };
 layout(set = 0, binding = 2) readonly buffer Cuts { uvec2 cut[]; };
+layout(set = 0, binding = 3) readonly buffer Branches { uint branch[]; };
 
 layout(push_constant) uniform Params {
     uint n_head;
@@ -15,19 +19,27 @@ layout(push_constant) uniform Params {
     uint members;
     uint n_past;
     uint t_off;
+    uint n_blocks; // with branches the blocks of all of them, else 0
+    uint base_blocks;
+    uint rows_at;
 } pc;
 
 void main() {
-    const uint p = gl_GlobalInvocationID.x;
-    const uint n_vis = pc.n_past + gl_GlobalInvocationID.z + 1u;
+    uint p = gl_GlobalInvocationID.x;
     const uint b = p / pc.members;
-    if (p >= n_vis || b >= n_vis / pc.members) {
+    if (b >= (pc.n_blocks > 0u ? pc.n_blocks : (pc.n_past + gl_GlobalInvocationID.z + 1u) / pc.members)) {
         return;
     }
     const uint tok = pc.t_off + gl_GlobalInvocationID.z;
-    const uint score = s[tok * pc.s_stride + b];
+    const int score = s[tok * pc.s_stride + b];
+    if (score < 0) {
+        return; // not seen by the token, which may see some of its positions all the same
+    }
+    if (pc.rows_at > 0u && b >= pc.base_blocks) {
+        p = branch[pc.rows_at + b * (pc.members + 1u) + 1u + p % pc.members];
+    }
     const uvec2 c = cut[tok];
-    if (score < c.x || (score == c.x && b > c.y)) {
+    if (score < int(c.x) || (score == int(c.x) && b > c.y)) {
         scores[(tok * pc.n_head + gl_GlobalInvocationID.y) * pc.a_stride + p] = -1.0e30;
     }
 }

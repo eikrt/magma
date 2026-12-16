@@ -329,13 +329,7 @@ fn select_positions(
     let keys = ops::linear_layer(model, &t.k_proj, h, n)?;
     ix.keys[n_past * dim..(n_past + n) * dim].copy_from_slice(&keys);
     for b in n_past / block..(n_past + n) / block {
-        let mut mean = vec![0f32; dim];
-        for member in ix.keys[b * block * dim..(b + 1) * block * dim].chunks_exact(dim) {
-            ops::add_assign(&mut mean, member);
-        }
-        mean.iter_mut().for_each(|v| *v /= block as f32);
-        let mut pooled = ops::rms_norm(&mean, &ix.k_norm, c.norm_eps);
-        rope.apply(&mut pooled, 1, b * block);
+        let pooled = pooled_key(ix, rope, b * block..(b + 1) * block, dim, b * block, c.norm_eps);
         ix.pooled[b * dim..(b + 1) * dim].copy_from_slice(&pooled);
     }
 
@@ -345,7 +339,6 @@ fn select_positions(
     let q = ops::linear_layer(model, &t.q_proj, h, n)?;
     let mut q = ops::rms_norm(&q, &ix.q_norm, c.norm_eps);
     rope.apply(&mut q, sp.n_head, n_past);
-    let scale = 1.0 / (dim as f32).sqrt();
     let pooled = &ix.pooled;
     Ok(q
         .par_chunks_exact(sp.n_head * dim)
@@ -357,23 +350,103 @@ fn select_positions(
             if n_blocks <= budget {
                 return Vec::new();
             }
-            // A block's score is the sum of what each scoring head finds relevant in it.
-            let mut scored: Vec<(f32, u32)> = (0..n_blocks)
-                .map(|b| {
-                    let key = &pooled[b * dim..(b + 1) * dim];
-                    let score: f32 = q.chunks_exact(dim).map(|qh| ops::dot(qh, key).max(0.0)).sum();
-                    (score * scale, b as u32)
-                })
-                .collect();
-            scored.select_nth_unstable_by(budget - 1, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-            let mut blocks: Vec<u32> = scored[..budget].iter().map(|&(_, b)| b).collect();
-            blocks.sort_unstable();
-            let block = block as u32;
-            let mut seen: Vec<u32> = blocks.iter().flat_map(|&b| b * block..(b + 1) * block).collect();
-            seen.extend(n_blocks as u32 * block..=pos as u32);
+            let blocks = best_blocks(q, &pooled[..n_blocks * dim], dim, budget);
+            let mut seen: Vec<u32> = blocks.iter().flat_map(|&b| b * block..(b + 1) * block).map(|p| p as u32).collect();
+            seen.extend(n_blocks as u32 * block as u32..=pos as u32);
             seen
         })
         .collect())
+}
+
+/// The numbers of the `budget` best of the blocks with these `pooled` keys for a token with
+/// the scoring queries `q`, in order; there must be at least as many. Of blocks with the same
+/// score the first ones are chosen.
+fn best_blocks(q: &[f32], pooled: &[f32], dim: usize, budget: usize) -> Vec<usize> {
+    let scale = 1.0 / (dim as f32).sqrt();
+    // A block's score is the sum of what each scoring head finds relevant in it.
+    let mut scored: Vec<(f32, usize)> = pooled
+        .chunks_exact(dim)
+        .enumerate()
+        .map(|(b, key)| {
+            let score: f32 = q.chunks_exact(dim).map(|qh| ops::dot(qh, key).max(0.0)).sum();
+            (score * scale, b)
+        })
+        .collect();
+    scored.select_nth_unstable_by(budget - 1, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut blocks: Vec<usize> = scored[..budget].iter().map(|&(_, b)| b).collect();
+    blocks.sort_unstable();
+    blocks
+}
+
+/// [`select_positions`] for the tokens of branches from `base` on, where `visible` has the
+/// cached positions of each token's sequence up to itself. Its blocks are those of the
+/// sequence: they need not lie side by side in the cache.
+#[allow(clippy::too_many_arguments)]
+fn select_branch_positions(
+    model: &Model,
+    t: &IndexerTensors,
+    ix: &mut Indexer,
+    rope: &Rope,
+    h: &[f32],
+    n_past: usize,
+    base: usize,
+    visible: Vec<Vec<u32>>,
+) -> Result<Vec<Vec<u32>>> {
+    let c = &model.config;
+    let sp = c.sparse.as_ref().expect("an indexer implies sparse attention parameters");
+    let (dim, block, n) = (sp.head_dim, t.block, visible.len());
+    let budget = sp.top_k / block;
+
+    let keys = ops::linear_layer(model, &t.k_proj, h, n)?;
+    ix.keys[n_past * dim..(n_past + n) * dim].copy_from_slice(&keys);
+    if visible.iter().all(|seen| seen.len() / block <= budget) {
+        return Ok(visible);
+    }
+    let q = ops::linear_layer(model, &t.q_proj, h, n)?;
+    let mut q = ops::rms_norm(&q, &ix.q_norm, c.norm_eps);
+    let ix = &*ix;
+    Ok(q.par_chunks_exact_mut(sp.n_head * dim)
+        .zip(visible)
+        .map(|(q, seen)| {
+            let n_blocks = seen.len() / block;
+            if n_blocks <= budget {
+                return seen;
+            }
+            rope.apply(q, sp.n_head, seen.len() - 1);
+            // The blocks before the base are the same for all; the others are made here.
+            let shared = base / block;
+            let mut pooled = ix.pooled[..shared * dim].to_vec();
+            for b in shared..n_blocks {
+                let members = &seen[b * block..(b + 1) * block];
+                pooled.extend(pooled_key(ix, rope, members.iter().map(|&p| p as usize), dim, b * block, c.norm_eps));
+            }
+            let blocks = best_blocks(q, &pooled, dim, budget);
+            let mut chosen: Vec<u32> = blocks.iter().flat_map(|&b| &seen[b * block..(b + 1) * block]).copied().collect();
+            chosen.extend(&seen[n_blocks * block..]);
+            chosen
+        })
+        .collect())
+}
+
+/// The scoring key of a block of these cached positions, the first of which stands at `first`
+/// in its sequence.
+fn pooled_key(ix: &Indexer, rope: &Rope, members: impl ExactSizeIterator<Item = usize>, dim: usize, first: usize, eps: f32) -> Vec<f32> {
+    let n = members.len() as f32;
+    let mut mean = vec![0f32; dim];
+    for p in members {
+        ops::add_assign(&mut mean, &ix.keys[p * dim..(p + 1) * dim]);
+    }
+    mean.iter_mut().for_each(|v| *v /= n);
+    let mut pooled = ops::rms_norm(&mean, &ix.k_norm, eps);
+    rope.apply(&mut pooled, 1, first);
+    pooled
+}
+
+/// The cached positions of the sequence that ends with the branch token `t` at position `at`:
+/// the shared ones, and after them those of its parent and of its own branch.
+fn branch_positions(base: usize, t: &BranchToken, owners: &[u32], at: usize) -> Vec<u32> {
+    let own = |p: &usize| owners[*p] == t.branch || (t.parent != 0 && owners[*p] == t.parent);
+    (0..base).chain((base..=at).filter(own)).map(|p| p as u32).collect()
 }
 
 /// Softmax attention over the cached keys and values of earlier positions.
@@ -404,18 +477,13 @@ fn attention_mixer(
     let q_width = if t.gated { 2 * q_dim } else { q_dim };
 
     let visible = match (&t.indexer, indexer, index_rope, branches) {
-        // A branch token sees the shared positions, and after them those of its own branch
-        // and of its parent.
-        (.., Some((base, tokens, owners))) => Some(
-            tokens
-                .iter()
-                .enumerate()
-                .map(|(i, t)| {
-                    let own = |p: &usize| owners[*p] == t.branch || (t.parent != 0 && owners[*p] == t.parent);
-                    (0..base).chain((base..=n_past + i).filter(own)).map(|p| p as u32).collect()
-                })
-                .collect(),
-        ),
+        (it, ix, rope, Some((base, tokens, owners))) => {
+            let visible = tokens.iter().enumerate().map(|(i, t)| branch_positions(base, t, owners, n_past + i)).collect();
+            Some(match (it, ix, rope) {
+                (Some(it), Some(ix), Some(rope)) => select_branch_positions(model, it, ix, rope, h, n_past, base, visible)?,
+                _ => visible,
+            })
+        }
         (Some(it), Some(ix), Some(rope), None) => Some(select_positions(model, it, ix, rope, h, n_past, n)?),
         _ => None,
     };
@@ -622,8 +690,9 @@ fn ple_rows(p: &PleConfig, tokens: &[TokenId], at: usize, rows: &mut Vec<u64>) {
     }
 }
 
-/// The n-gram embeddings (`[tokens, width]`) of the tokens from `n_past` on.
-pub(crate) fn ngram_embeddings(model: &Model, tokens: &[TokenId], n_past: usize) -> Result<Vec<f32>> {
+/// The n-gram embeddings (`[tokens, width]`) of the tokens that these sequences end with; of
+/// a longer one the last tokens, as many as the longest n-gram has, are enough.
+pub(crate) fn ngram_embeddings<'a>(model: &Model, sequences: impl Iterator<Item = &'a [TokenId]>) -> Result<Vec<f32>> {
     let (Some(p), Some(table)) = (&model.config.ple, &model.tensors.ple_table) else {
         return Err(Error::InvalidModel("n-gram embedding layer without its table".into()));
     };
@@ -633,9 +702,9 @@ pub(crate) fn ngram_embeddings(model: &Model, tokens: &[TokenId], n_past: usize)
         .byte_size(p.head_dim as u64)
         .ok_or_else(|| Error::Unsupported(format!("tensor `{}`: rows are not whole blocks", table.name)))?
         as usize;
-    let mut rows = Vec::with_capacity((tokens.len() - n_past) * p.n_heads());
-    for at in n_past..tokens.len() {
-        ple_rows(p, tokens, at, &mut rows);
+    let mut rows = Vec::new();
+    for tokens in sequences {
+        ple_rows(p, tokens, tokens.len() - 1, &mut rows);
     }
     // The rows of each token side by side. They are all over a table that may not be in
     // memory yet: several threads wait for the disk at once.
@@ -650,27 +719,25 @@ pub(crate) fn ngram_embeddings(model: &Model, tokens: &[TokenId], n_past: usize)
     Ok(emb)
 }
 
-/// Add what the n-gram embeddings of the new tokens say to the residual streams.
-#[allow(clippy::too_many_arguments)]
+/// Add what the n-gram embeddings `emb` of the new tokens say to the residual streams.
+/// `smooth` passes rows of these through the convolution with the state they continue.
 fn ple_inject(
     model: &Model,
     t: &PleTensors,
     w: &PleWeights,
-    rec: &mut Recurrent,
-    tokens: &[TokenId],
-    n_past: usize,
+    emb: &[f32],
     x: &mut [f32],
     n: usize,
+    smooth: impl FnOnce(&[f32], &dyn Fn(&mut Recurrent, &[f32]) -> Vec<f32>) -> Vec<f32>,
 ) -> Result<()> {
     let c = &model.config;
-    let emb = ngram_embeddings(model, &tokens[..n_past + n], n_past)?;
     let p = c.ple.as_ref().expect("the embeddings need it too");
     let (n_embd, n_streams) = (c.n_embd, c.n_streams());
 
     // How much each stream takes of the embedding's value depends on how well the
     // embedding's key matches what the stream holds.
-    let key = ops::linear_layer(model, &t.key, &emb, n)?;
-    let value = ops::linear_layer(model, &t.value, &emb, n)?;
+    let key = ops::linear_layer(model, &t.key, emb, n)?;
+    let value = ops::linear_layer(model, &t.value, emb, n)?;
     let key = ops::rms_norm_groups(&key, &w.norm_key, n_embd, c.norm_eps);
     let query = ops::rms_norm_groups(x, &w.norm_query, n_embd, c.norm_eps);
     let mut gated = vec![0f32; x.len()];
@@ -693,7 +760,9 @@ fn ple_inject(
 
     // A convolution over the last few n-gram spans smooths the injection over time.
     let normed = ops::rms_norm_groups(&gated, &w.norm_conv, n_embd, c.norm_eps);
-    let conv = ops::causal_conv(&mut rec.ple_conv, &normed, &w.conv, n_streams * n_embd, p.conv_kernel, p.ngram);
+    let conv = smooth(&normed, &|rec, rows| {
+        ops::causal_conv(&mut rec.ple_conv, rows, &w.conv, n_streams * n_embd, p.conv_kernel, p.ngram)
+    });
     for ((x, &g), &cv) in x.iter_mut().zip(&gated).zip(&conv) {
         *x += g + ops::silu(cv);
     }
@@ -731,7 +800,29 @@ impl CpuBackend {
         let layers = self.layers.iter_mut().zip(&model.tensors.layers).zip(&mut self.recurrent);
         for (l, ((layer, w), rec)) in layers.enumerate() {
             if let (Some(t), Some(pw)) = (&w.ple, &layer.ple) {
-                ple_inject(model, t, pw, rec, &self.tokens, n_past, &mut x, n)?;
+                let tokens = &self.tokens;
+                match branches {
+                    None => {
+                        let emb = ngram_embeddings(model, (n_past..n_past + n).map(|at| &tokens[..=at]))?;
+                        ple_inject(model, t, pw, &emb, &mut x, n, |rows, conv| conv(rec, rows))?;
+                    }
+                    // Every token follows those of its own branch.
+                    Some((base, new)) => {
+                        let sequence = |(i, t)| branch_positions(base, t, &self.owners, n_past + i);
+                        let sequences: Vec<Vec<TokenId>> =
+                            new.iter().enumerate().map(|at| sequence(at).iter().map(|&p| tokens[p as usize]).collect()).collect();
+                        let emb = ngram_embeddings(model, sequences.iter().map(Vec::as_slice))?;
+                        let states = &mut self.branch_states;
+                        ple_inject(model, t, pw, &emb, &mut x, n, |rows, conv| {
+                            let mut out = Vec::with_capacity(rows.len());
+                            for (t, row) in new.iter().zip(rows.chunks_exact(n_streams * n_embd)) {
+                                let state = states.get_mut(&t.branch).expect("made before the layers");
+                                out.extend(conv(&mut state[l], row));
+                            }
+                            out
+                        })?;
+                    }
+                }
             }
 
             // Token mixer.
@@ -782,7 +873,7 @@ impl Backend for CpuBackend {
 
     fn max_branches(&self) -> usize {
         // Branches share the cached keys and values, and have recurrent states of their own.
-        if self.model.config.can_branch() { MAX_BRANCHES } else { 0 }
+        MAX_BRANCHES
     }
 
     fn eval_branches(&mut self, base: usize, tokens: &[BranchToken], n_out: usize) -> Result<Vec<Vec<f32>>> {
