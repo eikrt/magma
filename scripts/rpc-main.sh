@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Start the HTTP server with the first layers of the model on remote workers, which
-# scripts/rpc-server.sh starts. Run this on the machine that has the model file.
+# scripts/rpc-worker.sh starts. Run this on the machine that has the model file.
 #
-#   scripts/rpc-client.sh MODEL.gguf HOST[:PORT][,HOST[:PORT]...] [magma-server options...]
+#   scripts/rpc-main.sh MODEL.gguf HOST[:PORT][,HOST[:PORT]...] [magma-server options...]
 #
 # Environment: CTX (context per slot, 16384), SLOTS (4), HOST (127.0.0.1), PORT (8080).
 set -euo pipefail
