@@ -11,6 +11,7 @@ pub mod model;
 pub mod plan;
 pub mod quant;
 pub mod reasoning;
+pub mod rpc;
 pub mod sampler;
 pub mod session;
 pub mod template;

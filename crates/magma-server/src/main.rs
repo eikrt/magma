@@ -8,6 +8,7 @@ use magma::Model;
 use magma::backend::Backend;
 use magma::backend::cpu::CpuBackend;
 use magma::backend::vk::{GpuOptions, VkBackend};
+use magma::rpc::{PipelineBackend, RpcOptions};
 use magma::template::ChatTemplate;
 use magma_server::engine::Engine;
 use magma_server::{AppState, router};
@@ -36,6 +37,13 @@ struct Args {
     slots: usize,
     #[arg(long, value_enum, default_value_t = BackendKind::Vulkan)]
     backend: BackendKind,
+    /// Workers on other machines (`magma rpc-server`) that take the first layers of the
+    /// model, as HOST[:PORT],... in the order of the layers.
+    #[arg(long, value_delimiter = ',', value_name = "HOST[:PORT]")]
+    rpc: Vec<String>,
+    /// How many layers each worker takes; the rest stay here [default: by video memory].
+    #[arg(long, value_delimiter = ',', value_name = "LAYERS", requires = "rpc")]
+    rpc_split: Option<Vec<usize>>,
     /// Model name reported by the API (defaults to the file name without extension).
     #[arg(long)]
     alias: Option<String>,
@@ -61,6 +69,21 @@ fn main() -> Result<()> {
     let model = Arc::new(Model::open(&args.model).with_context(|| format!("loading {}", args.model.display()))?);
     anyhow::ensure!(args.slots >= 1, "--slots must be at least 1");
     let engine = match args.backend {
+        BackendKind::Cpu if !args.rpc.is_empty() => anyhow::bail!("--rpc needs the Vulkan backend"),
+        BackendKind::Vulkan if !args.rpc.is_empty() => {
+            let options = RpcOptions {
+                workers: args.rpc.clone(),
+                split: args.rpc_split.clone(),
+            };
+            let progress = |text: &str| eprintln!("[rpc] {text}");
+            let backend =
+                PipelineBackend::connect(model.clone(), args.ctx, args.slots, &options, &GpuOptions::from_env(), &progress)?;
+            if args.slots == 1 {
+                Engine::new(model.tokenizer.clone(), Box::new(backend))
+            } else {
+                Engine::with_slots(model.tokenizer.clone(), Box::new(backend))
+            }
+        }
         BackendKind::Cpu => {
             anyhow::ensure!(args.slots == 1, "the CPU backend serves one slot only");
             let backend: Box<dyn Backend> = Box::new(CpuBackend::new(model.clone(), args.ctx)?);

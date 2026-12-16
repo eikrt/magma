@@ -19,6 +19,9 @@ pub enum Error {
     /// A Vulkan call failed or the device lacks something required.
     #[error("gpu: {0}")]
     Gpu(String),
+    /// A worker on another machine failed or cannot be reached (see [`crate::rpc`]).
+    #[error("remote worker: {0}")]
+    Remote(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

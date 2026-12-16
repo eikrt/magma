@@ -166,6 +166,27 @@ pub trait MultiBackend: Send {
     fn name(&self) -> &'static str;
 }
 
+/// The first layers of a model, or some in the middle, on a device of their own (see
+/// [`crate::rpc`]). It keeps the caches of these layers for every slot.
+pub trait FrontStage: Send {
+    /// Evaluate `work` as [`MultiBackend::step`] does, but return the residual `[n_embd]`
+    /// of every token after the last layer of the stage instead of logits. `input` is the
+    /// residual after the stage before this one, or nothing for the first.
+    fn forward(&mut self, work: &[Work<'_>], input: Option<&[f32]>) -> Result<Vec<f32>>;
+    /// As in [`MultiBackend`].
+    fn n_slots(&self) -> usize;
+    fn n_past(&self, slot: usize) -> usize;
+    fn truncate(&mut self, slot: usize, n: usize);
+    fn checkpoint(&mut self, slot: usize);
+    fn forget_branches(&mut self, slot: usize, branches: &[u32]);
+}
+
+/// The last layers of a model with its output head.
+pub trait LastStage: MultiBackend {
+    /// [`MultiBackend::step`] from the residual after the stage before this one.
+    fn step_from(&mut self, work: &[Work<'_>], input: Option<&[f32]>) -> Result<Vec<Vec<Vec<f32>>>>;
+}
+
 /// The branches that start in `tokens`, given whether a branch is `known` already, each
 /// with its parent. Fails if a parent has tokens in the same call.
 pub(crate) fn new_branches(tokens: &[BranchToken], known: impl Fn(u32) -> bool) -> Result<Vec<(u32, u32)>> {

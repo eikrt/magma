@@ -3,10 +3,11 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use magma::backend::Backend;
+use magma::backend::{Backend, FrontStage, MultiBackend};
 use magma::backend::cpu::CpuBackend;
-use magma::backend::vk::{GpuOptions, VkBackend};
+use magma::backend::vk::{Gpu, GpuOptions, Stage, VkBackend};
 use magma::gguf::Gguf;
+use magma::rpc::{self, PipelineBackend, RpcOptions};
 use magma::sampler::SamplerParams;
 use magma::session::{GenerateParams, Session};
 use magma::Model;
@@ -55,6 +56,8 @@ enum Command {
         /// Largest allowed difference between any two logits.
         #[arg(long, default_value_t = 0.02)]
         tolerance: f32,
+        #[command(flatten)]
+        rpc: RpcArgs,
     },
     /// Measure prompt and generation speed.
     Bench {
@@ -81,6 +84,21 @@ enum Command {
         /// of parts: `-n` steps of each width after the prompt.
         #[arg(long)]
         branches: bool,
+        #[command(flatten)]
+        rpc: RpcArgs,
+    },
+    /// Lend this machine's GPU to magma on another machine (its `--rpc` option). There is no
+    /// authentication or encryption: use it only in a network you trust.
+    RpcServer {
+        /// Address to listen on. The default only accepts local connections.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: std::net::IpAddr,
+        #[arg(short, long, default_value_t = rpc::DEFAULT_PORT)]
+        port: u16,
+        /// Where to keep the weights received [default: magma/rpc in $XDG_CACHE_HOME, else
+        /// in ~/.cache].
+        #[arg(long)]
+        cache: Option<PathBuf>,
     },
     /// Print the most likely next tokens after a prompt, with their probabilities.
     Top {
@@ -95,6 +113,34 @@ enum Command {
         #[arg(long, value_enum, default_value_t = BackendKind::Vulkan)]
         backend: BackendKind,
     },
+}
+
+/// Workers on other machines.
+#[derive(clap::Args)]
+struct RpcArgs {
+    /// Workers (`magma rpc-server`) that take the first layers of the model, as
+    /// HOST[:PORT],... in the order of the layers.
+    #[arg(long, value_delimiter = ',', value_name = "HOST[:PORT]")]
+    rpc: Vec<String>,
+    /// How many layers each worker takes; the rest stay here [default: by video memory].
+    #[arg(long, value_delimiter = ',', value_name = "LAYERS", requires = "rpc")]
+    rpc_split: Option<Vec<usize>>,
+}
+
+impl RpcArgs {
+    /// `None` without workers.
+    fn connect(&self, kind: BackendKind, model: &Arc<Model>, n_ctx: usize, n_slots: usize) -> Result<Option<PipelineBackend>> {
+        if self.rpc.is_empty() {
+            return Ok(None);
+        }
+        anyhow::ensure!(matches!(kind, BackendKind::Vulkan), "--rpc needs the Vulkan backend");
+        let options = RpcOptions {
+            workers: self.rpc.clone(),
+            split: self.rpc_split.clone(),
+        };
+        let gpu = GpuOptions::from_env();
+        Ok(Some(PipelineBackend::connect(model.clone(), n_ctx, n_slots, &options, &gpu, &|text| eprintln!("[rpc] {text}"))?))
+    }
 }
 
 #[derive(clap::Args)]
@@ -145,6 +191,8 @@ struct RunArgs {
     /// Treat special tokens written in the prompt as plain text.
     #[arg(long)]
     no_special: bool,
+    #[command(flatten)]
+    rpc: RpcArgs,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -187,7 +235,8 @@ fn main() -> Result<()> {
             prompt,
             steps,
             tolerance,
-        } => verify(&model, &prompt, steps, tolerance),
+            rpc,
+        } => verify(&model, &prompt, steps, tolerance, &rpc),
         Command::Bench {
             model,
             prompt_tokens,
@@ -197,13 +246,15 @@ fn main() -> Result<()> {
             profile,
             batch,
             branches,
+            rpc,
         } => {
             if branches {
-                bench_branches(&model, prompt_tokens, gen_tokens, ctx, backend)
+                bench_branches(&model, prompt_tokens, gen_tokens, ctx, backend, &rpc)
             } else {
-                bench(&model, prompt_tokens, gen_tokens, ctx, backend, profile, batch)
+                bench(&model, prompt_tokens, gen_tokens, ctx, backend, profile, batch, &rpc)
             }
         }
+        Command::RpcServer { host, port, cache } => rpc_server(host, port, cache),
         Command::Top {
             model,
             prompt,
@@ -212,6 +263,42 @@ fn main() -> Result<()> {
             backend,
         } => top(&model, &prompt, k, ctx, backend),
     }
+}
+
+/// The backend that the options ask for.
+fn open_backend(kind: BackendKind, model: &Arc<Model>, n_ctx: usize, rpc: &RpcArgs) -> Result<Box<dyn Backend>> {
+    match rpc.connect(kind, model, n_ctx, 1)? {
+        Some(pipeline) => Ok(Box::new(pipeline)),
+        None => make_backend(kind, model, n_ctx),
+    }
+}
+
+fn rpc_server(host: std::net::IpAddr, port: u16, cache: Option<PathBuf>) -> Result<()> {
+    let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let cache = match cache {
+        Some(dir) => dir,
+        None => set("XDG_CACHE_HOME")
+            .or_else(|| set("HOME").map(|home| home.join(".cache")))
+            .context("there is no home directory for the weights; name one with --cache")?
+            .join("magma/rpc"),
+    };
+    let options = GpuOptions::from_env();
+    let (name, bytes) = {
+        let gpu = Gpu::new(&options)?;
+        (gpu.name().to_string(), gpu.device_local_bytes())
+    };
+    let listener = std::net::TcpListener::bind((host, port)).with_context(|| format!("listening on {host}:{port}"))?;
+    eprintln!("{name}: {:.1} GiB, at {}", bytes as f64 / (1u64 << 30) as f64, listener.local_addr()?);
+    eprintln!("weights are kept in {}", cache.display());
+    if !host.is_loopback() {
+        eprintln!("warning: anyone who can reach this address can use it; there is no authentication or encryption");
+    }
+    let loader = move |model, n_ctx, n_slots, layers| -> magma::Result<Box<dyn FrontStage>> {
+        let stage = Stage { layers, head: false };
+        Ok(Box::new(VkBackend::with_stage(model, n_ctx, n_slots, stage, &options)?))
+    };
+    rpc::Worker::new(name, bytes, cache, Box::new(loader)).serve(&listener)?;
+    Ok(())
 }
 
 fn inspect(path: &PathBuf, list_tensors: bool) -> Result<()> {
@@ -293,7 +380,7 @@ fn tokenize(path: &PathBuf, text: &str, parse_special: bool, ids_only: bool) -> 
 fn run(args: RunArgs) -> Result<()> {
     let config = magma::config::Config::load(args.config.as_deref())?;
     let model = open_model(&args.model)?;
-    let backend = make_backend(args.backend, &model, args.ctx)?;
+    let backend = open_backend(args.backend, &model, args.ctx, &args.rpc)?;
     let mut session = Session::new(backend);
 
     let prompt = model.tokenizer.encode(&args.prompt, true, !args.no_special);
@@ -412,12 +499,21 @@ fn eval_batched(backend: &mut dyn Backend, tokens: &[u32]) -> Result<Vec<f32>> {
     Ok(logits)
 }
 
-fn verify(path: &PathBuf, prompt: &str, steps: usize, tolerance: f32) -> Result<()> {
+fn verify(path: &PathBuf, prompt: &str, steps: usize, tolerance: f32, rpc: &RpcArgs) -> Result<()> {
     let model = open_model(path)?;
     let n_ctx = 512;
     let mut cpu = CpuBackend::new(model.clone(), n_ctx)?;
-    let mut gpu = VkBackend::new(model.clone(), n_ctx, &GpuOptions::from_env())?;
-    println!("device: {}", gpu.gpu().name());
+    // Kept concrete, for its validation messages.
+    let mut vulkan = None;
+    let mut pipeline = rpc.connect(BackendKind::Vulkan, &model, n_ctx, 1)?;
+    let gpu: &mut dyn Backend = match &mut pipeline {
+        Some(p) => p,
+        None => {
+            let v = vulkan.insert(VkBackend::new(model.clone(), n_ctx, &GpuOptions::from_env())?);
+            println!("device: {}", v.gpu().name());
+            v
+        }
+    };
 
     let tokens = model.tokenizer.encode(prompt, true, true);
     anyhow::ensure!(tokens.len() >= 2, "the prompt must be at least two tokens long");
@@ -448,7 +544,7 @@ fn verify(path: &PathBuf, prompt: &str, steps: usize, tolerance: f32) -> Result<
     //    evaluation, the KV cache across calls, and single-token decoding.
     let split = tokens.len() / 2;
     println!("prompt: {} tokens", tokens.len());
-    let (c, g) = (eval_batched(&mut cpu, &tokens[..split])?, eval_batched(&mut gpu, &tokens[..split])?);
+    let (c, g) = (eval_batched(&mut cpu, &tokens[..split])?, eval_batched(gpu, &tokens[..split])?);
     check(&format!("batch of {split}"), &c, &g);
     // Models with recurrent layers can only go back to a position saved like this.
     cpu.checkpoint();
@@ -482,7 +578,7 @@ fn verify(path: &PathBuf, prompt: &str, steps: usize, tolerance: f32) -> Result<
         "after rewinding to {split} the GPU is at {keep} and the CPU at {}",
         cpu.n_past()
     );
-    let g = eval_batched(&mut gpu, &tokens[keep..])?;
+    let g = eval_batched(gpu, &tokens[keep..])?;
     let c = eval_batched(&mut cpu, &tokens[keep..])?;
     check(&format!("rewind to {keep}, batch of {}", tokens.len() - keep), &c, &g);
 
@@ -536,9 +632,14 @@ fn verify(path: &PathBuf, prompt: &str, steps: usize, tolerance: f32) -> Result<
     // 5. Slots: sequences side by side in one backend, at different lengths and with
     //    different numbers of tokens per step, must each give the logits they give alone.
     if tokens.len() >= 8 {
-        use magma::backend::{MultiBackend, Work};
+        use magma::backend::Work;
         let n_slots = 3;
-        let mut multi = VkBackend::with_slots(model.clone(), n_ctx, n_slots, &GpuOptions::from_env())?;
+        // A worker serves one connection at a time.
+        let remote = pipeline.take().is_some();
+        let mut multi: Box<dyn MultiBackend> = match rpc.connect(BackendKind::Vulkan, &model, n_ctx, n_slots)? {
+            Some(p) if remote => Box::new(p),
+            _ => Box::new(VkBackend::with_slots(model.clone(), n_ctx, n_slots, &GpuOptions::from_env())?),
+        };
         let seqs: Vec<&[u32]> = (0..n_slots).map(|s| &tokens[s..]).collect();
         // Tokens fed per step: a prompt chunk first, then one or two at a time.
         let first = [seqs[0].len() / 2, 1, 3];
@@ -577,8 +678,8 @@ fn verify(path: &PathBuf, prompt: &str, steps: usize, tolerance: f32) -> Result<
             }
             if round == 2 {
                 // Going back in one slot leaves the others alone.
-                MultiBackend::checkpoint(&mut multi, 1);
-                let at = MultiBackend::n_past(&multi, 1);
+                multi.checkpoint(1);
+                let at = multi.n_past(1);
                 let more = Work {
                     slot: 1,
                     tokens: &seqs[0][..2],
@@ -586,8 +687,8 @@ fn verify(path: &PathBuf, prompt: &str, steps: usize, tolerance: f32) -> Result<
                     branches: None,
                 };
                 multi.step(&[more])?;
-                MultiBackend::truncate(&mut multi, 1, at);
-                anyhow::ensure!(MultiBackend::n_past(&multi, 1) == at, "slot 1 did not return to position {at}");
+                multi.truncate(1, at);
+                anyhow::ensure!(multi.n_past(1) == at, "slot 1 did not return to position {at}");
             }
         }
         for s in 0..n_slots {
@@ -604,7 +705,7 @@ fn verify(path: &PathBuf, prompt: &str, steps: usize, tolerance: f32) -> Result<
         println!("  slots: not checked (the prompt is too short)");
     }
 
-    let issues = gpu.gpu().validation_issues();
+    let issues = vulkan.as_ref().map_or(0, |v| v.gpu().validation_issues());
     println!("worst difference: {worst:.5} (tolerance {tolerance}), validation messages: {issues}");
     anyhow::ensure!(failures == 0, "{failures} comparison(s) failed");
     anyhow::ensure!(issues == 0, "Vulkan validation reported {issues} problem(s)");
@@ -614,9 +715,9 @@ fn verify(path: &PathBuf, prompt: &str, steps: usize, tolerance: f32) -> Result<
 
 /// Time steps of planned parallel decoding: one token of each of `width` branches after a
 /// shared prompt, for every width the backend allows.
-fn bench_branches(path: &PathBuf, prompt_tokens: usize, steps: usize, ctx: usize, kind: BackendKind) -> Result<()> {
+fn bench_branches(path: &PathBuf, prompt_tokens: usize, steps: usize, ctx: usize, kind: BackendKind, rpc: &RpcArgs) -> Result<()> {
     let model = open_model(path)?;
-    let mut backend = make_backend(kind, &model, ctx)?;
+    let mut backend = open_backend(kind, &model, ctx, rpc)?;
     let max = backend.max_branches();
     anyhow::ensure!(max > 0, "this backend cannot evaluate branches for this model");
     anyhow::ensure!(prompt_tokens >= 1 && steps >= 4, "the prompt needs a token and a width at least four steps");
@@ -678,6 +779,7 @@ fn bench_branches(path: &PathBuf, prompt_tokens: usize, steps: usize, ctx: usize
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bench(
     path: &PathBuf,
     prompt_tokens: usize,
@@ -686,6 +788,7 @@ fn bench(
     kind: BackendKind,
     profile: bool,
     batch: usize,
+    rpc: &RpcArgs,
 ) -> Result<()> {
     anyhow::ensure!(batch >= 1, "a step needs at least one token");
     let model = open_model(path)?;
@@ -695,14 +798,18 @@ fn bench(
     // The Vulkan backend is kept concrete so its profiler is reachable.
     let mut vulkan = None;
     let mut other = None;
+    let mut pipeline = rpc.connect(kind, &model, ctx, 1)?;
+    anyhow::ensure!(!profile || pipeline.is_none(), "--profile does not work with --rpc");
     match kind {
+        _ if pipeline.is_some() => {}
         BackendKind::Vulkan => vulkan = Some(VkBackend::new(model.clone(), ctx, &GpuOptions::from_env())?),
         _ => other = Some(make_backend(kind, &model, ctx)?),
     }
     anyhow::ensure!(!profile || vulkan.is_some(), "--profile needs the Vulkan backend");
-    let backend: &mut dyn Backend = match (&mut vulkan, &mut other) {
-        (Some(v), _) => v,
-        (_, Some(o)) => &mut **o,
+    let backend: &mut dyn Backend = match (&mut vulkan, &mut other, &mut pipeline) {
+        (Some(v), ..) => v,
+        (_, Some(o), _) => &mut **o,
+        (.., Some(p)) => p,
         _ => unreachable!("one backend was created"),
     };
 
@@ -722,14 +829,18 @@ fn bench(
     }
     let prompt_time = start.elapsed();
 
+    if let Some(p) = &mut pipeline {
+        p.take_times();
+    }
     if profile {
         let v = vulkan.as_mut().expect("checked above");
         v.enable_profiling()?;
         v.reset_host_profile();
     }
-    let backend: &mut dyn Backend = match (&mut vulkan, &mut other) {
-        (Some(v), _) => v,
-        (_, Some(o)) => &mut **o,
+    let backend: &mut dyn Backend = match (&mut vulkan, &mut other, &mut pipeline) {
+        (Some(v), ..) => v,
+        (_, Some(o), _) => &mut **o,
+        (.., Some(p)) => p,
         _ => unreachable!("one backend was created"),
     };
     let start = std::time::Instant::now();
@@ -758,6 +869,17 @@ fn bench(
         prompt_tokens as f64 / prompt_time.as_secs_f64(),
         gen_tokens as f64 / gen_time.as_secs_f64().max(1e-9),
     );
+    if let Some(p) = &mut pipeline {
+        let t = p.take_times();
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3 / t.steps.max(1) as f64;
+        println!(
+            "per step of the generation: {:.2} ms = workers {:.2} + here {:.2} + network {:.2}",
+            ms(t.total),
+            ms(t.workers),
+            ms(t.local),
+            ms(t.network())
+        );
+    }
     if let Some(v) = vulkan.as_ref().filter(|_| profile) {
         let rows = v.profile();
         let total: f64 = rows.iter().map(|r| r.2).sum();

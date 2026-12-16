@@ -4,12 +4,13 @@ mod buffer;
 mod device;
 mod kernel;
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use rayon::prelude::*;
 
 use crate::backend::cpu::ops;
-use crate::backend::{Backend, BranchToken, MultiBackend, Work, check_branch_args, check_eval_args, new_branches};
+use crate::backend::{Backend, BranchToken, FrontStage, LastStage, MultiBackend, Work, check_branch_args, check_eval_args, new_branches};
 use crate::error::{Error, Result};
 use crate::model::{Ffn, Linear, Mixer, Model, Pre};
 use crate::tokenizer::TokenId;
@@ -127,8 +128,11 @@ struct Scratch {
     /// Host-visible integers: the branch of each of the cached positions of all slots, then
     /// the parent and the position of each token of a batch.
     branches: Buffer,
-    /// Host-visible logits `[n_vocab]` for up to `MAX_ROWS` tokens.
+    /// Host-visible logits `[n_vocab]` for up to `MAX_ROWS` tokens (one element without the
+    /// output head).
     logits: Buffer,
+    /// Host-visible residual after the last layer (one element with the output head).
+    hidden: Buffer,
 }
 
 /// The state of all recurrent layers, which cannot be cut back to an earlier position the
@@ -190,19 +194,29 @@ struct Group<'a> {
     tokens: Option<&'a [BranchToken]>,
 }
 
+/// The part of a model that a backend holds: some of its layers, and the output head or not.
+/// The stages of a model, each on its own device, evaluate a step in turn: the first starts
+/// from the tokens and each other one from the residual of the one before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stage {
+    pub layers: Range<usize>,
+    pub head: bool,
+}
+
 pub struct VkBackend {
     // Field order is drop order: everything that owns GPU objects goes before `gpu`'s last
     // reference is released (each object also holds its own `Arc<Gpu>`).
     runner: Runner,
     kernels: Kernels,
     layers: Vec<Layer>,
-    output_norm: Buffer,
-    output: Part,
+    /// The output norm and projection, if this is the last stage.
+    head: Option<(Buffer, Part)>,
     rope_table: Buffer,
     scratch: Scratch,
     slots: Vec<Slot>,
     gpu: Arc<Gpu>,
     model: Arc<Model>,
+    stage: Stage,
     /// Positions per slot.
     n_ctx: usize,
     device_bytes: u64,
@@ -222,14 +236,19 @@ impl VkBackend {
     /// A backend with `n_slots` sequences of `n_ctx` positions each (see [`MultiBackend`]);
     /// as a [`Backend`] it uses the first.
     pub fn with_slots(model: Arc<Model>, n_ctx: usize, n_slots: usize, options: &GpuOptions) -> Result<Self> {
-        let c = &model.config;
-        if n_slots == 0 {
-            return Err(Error::InvalidInput("a backend needs at least one slot".into()));
-        }
-        // Refuse what cannot run before touching the device.
-        let Pre::Norm(output_norm) = &model.tensors.output_pre else {
-            return Err(unsupported("this model's output head"));
+        let stage = Stage {
+            layers: 0..model.config.n_layer,
+            head: true,
         };
+        Self::with_stage(model, n_ctx, n_slots, stage, options)
+    }
+
+    /// Fails if this backend cannot run `model`.
+    pub fn check_model(model: &Model) -> Result<()> {
+        let c = &model.config;
+        if !matches!(model.tensors.output_pre, Pre::Norm(_)) {
+            return Err(unsupported("this model's output head"));
+        }
         for l in &model.tensors.layers {
             let plain = l.ple.is_none()
                 && matches!(l.attn_pre, Pre::Norm(_))
@@ -244,14 +263,8 @@ impl VkBackend {
                 return Err(unsupported("this model's layers"));
             }
         }
-        let delta = c.delta.as_ref();
-
-        let gpu = Arc::new(Gpu::new(options)?);
-        let n_ctx = n_ctx.clamp(1, c.n_ctx_train);
-        let (q_dim, kv_dim) = (c.q_dim(), c.kv_dim());
-
         // The kernels read activations four at a time and mix attention values in groups.
-        let delta_widths = delta.map_or(true, |d| d.head_dim % 4 == 0);
+        let delta_widths = c.delta.as_ref().is_none_or(|d| d.head_dim % 4 == 0);
         if c.n_embd % 4 != 0 || c.n_ff % 4 != 0 || c.head_dim % Kernels::ATTN_DIMS_PER_GROUP != 0 || !delta_widths {
             return Err(Error::Unsupported(format!(
                 "the Vulkan backend needs layer widths that are multiples of 4 and a head dimension \
@@ -262,6 +275,31 @@ impl VkBackend {
                 c.head_dim
             )));
         }
+        Ok(())
+    }
+
+    /// [`VkBackend::with_slots`] for a part of the model. One without the output head gives
+    /// no logits and is only of use as a [`FrontStage`]; one that does not start at the first
+    /// layer needs the residual of the stage before it (see [`LastStage`]).
+    pub fn with_stage(model: Arc<Model>, n_ctx: usize, n_slots: usize, stage: Stage, options: &GpuOptions) -> Result<Self> {
+        let c = &model.config;
+        if n_slots == 0 {
+            return Err(Error::InvalidInput("a backend needs at least one slot".into()));
+        }
+        if stage.layers.start > stage.layers.end || stage.layers.end > c.n_layer || stage.head && stage.layers.end != c.n_layer {
+            return Err(Error::InvalidInput(format!("{stage:?} is not a part of a model of {} layers", c.n_layer)));
+        }
+        // Refuse what cannot run before touching the device.
+        Self::check_model(&model)?;
+        let Pre::Norm(output_norm) = &model.tensors.output_pre else {
+            unreachable!("checked above");
+        };
+        let tensors = &model.tensors.layers[stage.layers.clone()];
+        let delta = c.delta.as_ref();
+
+        let gpu = Arc::new(Gpu::new(options)?);
+        let n_ctx = n_ctx.clamp(1, c.n_ctx_train);
+        let (q_dim, kv_dim) = (c.q_dim(), c.kv_dim());
         let kernels = Kernels::new(&gpu)?;
         let mut runner = Runner::new(&gpu)?;
         let mut uploader = Uploader::new(&gpu)?;
@@ -300,9 +338,9 @@ impl VkBackend {
             Ok(b)
         };
 
-        let mut layers = Vec::with_capacity(c.n_layer);
+        let mut layers = Vec::with_capacity(tensors.len());
         let mut recurrent_len = 0;
-        for l in &model.tensors.layers {
+        for l in tensors {
             let mut group = |layers: Vec<(&Linear, usize)>| -> Result<Vec<Part>> {
                 layers.into_iter().map(|(l, column)| part(l, column)).collect()
             };
@@ -338,7 +376,7 @@ impl VkBackend {
             let ffn_down = part(down, 0)?;
             layers.push((mixer, gate_up, ffn_down));
         }
-        let output = part(&model.tensors.output, 0)?;
+        let output = if stage.head { Some(part(&model.tensors.output, 0)?) } else { None };
 
         // Small tensors that are read as plain numbers.
         let mut small = |data: &[f32]| -> Result<Buffer> {
@@ -346,8 +384,8 @@ impl VkBackend {
             device_bytes.set(device_bytes.get() + b.size());
             Ok(b)
         };
-        let mut built = Vec::with_capacity(c.n_layer);
-        for (l, (mut mixer, gate_up, ffn_down)) in model.tensors.layers.iter().zip(layers) {
+        let mut built = Vec::with_capacity(tensors.len());
+        for (l, (mut mixer, gate_up, ffn_down)) in tensors.iter().zip(layers) {
             let (Pre::Norm(attn_norm), Pre::Norm(ffn_norm)) = (&l.attn_pre, &l.ffn_pre) else {
                 unreachable!("checked above");
             };
@@ -390,7 +428,10 @@ impl VkBackend {
             });
         }
         let layers = built;
-        let output_norm = small(&model.tensor_f32(output_norm)?)?;
+        let head = match output {
+            Some(output) => Some((small(&model.tensor_f32(output_norm)?)?, output)),
+            None => None,
+        };
 
         let rope = ops::Rope::new(
             c.rope.kind,
@@ -422,7 +463,8 @@ impl VkBackend {
             act: device(b * c.n_ff)?,
             scores: device(b * c.n_head * n_ctx)?,
             branches: Buffer::new(&gpu, (n_slots * n_ctx + 2 * b) as u64 * 4, Placement::Host)?,
-            logits: Buffer::new(&gpu, (MAX_ROWS * c.n_vocab) as u64 * 4, Placement::Host)?,
+            logits: Buffer::new(&gpu, if stage.head { MAX_ROWS * c.n_vocab } else { 1 } as u64 * 4, Placement::Host)?,
+            hidden: Buffer::new(&gpu, if stage.head { 1 } else { b * c.n_embd } as u64 * 4, Placement::Host)?,
         };
         let mut slots = Vec::with_capacity(n_slots);
         for i in 0..n_slots {
@@ -444,13 +486,13 @@ impl VkBackend {
             runner,
             kernels,
             layers,
-            output_norm,
-            output,
+            head,
             rope_table,
             scratch,
             slots,
             gpu,
             model,
+            stage,
             n_ctx,
             device_bytes: device_bytes.get(),
             host_time: Default::default(),
@@ -527,7 +569,11 @@ impl VkBackend {
     /// item's last `n_out` tokens in `scratch.logits`, the items' rows in turn. Tokens of
     /// branches share the positions of their slot before their base (see
     /// [`Backend::eval_branches`]).
-    fn run(&mut self, work: &[Work<'_>]) -> Result<()> {
+    ///
+    /// `input` is the residual of the tokens after the stage before this one; the first
+    /// stage has none. Without the output head the residual of all tokens is left in
+    /// `scratch.hidden` instead of logits.
+    fn run(&mut self, work: &[Work<'_>], input: Option<&[f32]>) -> Result<()> {
         let n: usize = work.iter().map(|w| w.tokens.len()).sum();
         let n_rows: usize = work.iter().map(|w| w.n_out).sum();
         if n == 0 {
@@ -536,6 +582,14 @@ impl VkBackend {
         if n > MAX_BATCH || n_rows > MAX_ROWS {
             return Err(Error::InvalidInput(format!(
                 "{n} tokens with {n_rows} rows of logits exceed the batch limit of {MAX_BATCH}"
+            )));
+        }
+        let expected = (self.stage.layers.start > 0).then_some(n * self.model.config.n_embd);
+        if input.map(<[f32]>::len) != expected {
+            return Err(Error::InvalidInput(format!(
+                "a stage of layers {:?} got {:?} input elements for {n} tokens, not {expected:?}",
+                self.stage.layers,
+                input.map(<[f32]>::len)
             )));
         }
         for (i, w) in work.iter().enumerate() {
@@ -611,13 +665,14 @@ impl VkBackend {
         };
 
         let started = std::time::Instant::now();
-        let embd = ops::embed(model, &model.tensors.token_embd, &ids)?;
-        self.scratch.embd.write_f32(0, &embd);
+        match input {
+            Some(residual) => self.scratch.embd.write_f32(0, residual),
+            None => self.scratch.embd.write_f32(0, &ops::embed(model, &model.tensors.token_embd, &ids)?),
+        }
         self.host_time[0] += started.elapsed();
 
         let (k, s) = (&self.kernels, &self.scratch);
-        let (layers, rope_table, output_norm, output) =
-            (&self.layers, &self.rope_table, &self.output_norm, &self.output);
+        let (layers, rope_table, head) = (&self.layers, &self.rope_table, &self.head);
         let slots = &self.slots;
         // The tokens that continue one recurrent state, in order: those of a slot, or of
         // branches each on its own.
@@ -783,6 +838,10 @@ impl VkBackend {
                 linear(&l.ffn_down, Rows::new(&s.act, 0, c.n_ff), &s.x, n_embd, n, true);
             }
 
+            let Some((output_norm, output)) = head else {
+                rec.copy(&s.x, 0, &s.hidden, 0, (n * n_embd) as u64 * 4);
+                return;
+            };
             // Logits for each item's last tokens only, gathered into consecutive rows.
             if n_rows == 0 {
                 return;
@@ -874,15 +933,77 @@ impl VkBackend {
     }
 }
 
-impl Backend for VkBackend {
-    fn eval(&mut self, tokens: &[TokenId]) -> Result<Vec<f32>> {
-        self.run(&[Work {
+impl VkBackend {
+    /// [`VkBackend::run`] with the logits of each item.
+    fn run_rows(&mut self, work: &[Work<'_>], input: Option<&[f32]>) -> Result<Vec<Vec<Vec<f32>>>> {
+        if self.head.is_none() && work.iter().any(|w| w.n_out > 0) {
+            return Err(Error::InvalidInput("logits were asked of a stage without the output head".into()));
+        }
+        self.run(work, input)?;
+        let mut row = 0;
+        let mut out = Vec::with_capacity(work.len());
+        for w in work {
+            out.push((row..row + w.n_out).map(|r| self.read_logits(r)).collect());
+            row += w.n_out;
+        }
+        Ok(out)
+    }
+
+    /// [`VkBackend::run_rows`] for the first slot.
+    fn run_one(&mut self, tokens: &[TokenId], n_out: usize, branches: Option<(usize, &[BranchToken])>) -> Result<Vec<Vec<f32>>> {
+        let work = Work {
             slot: 0,
             tokens,
-            n_out: 1,
-            branches: None,
-        }])?;
-        Ok(self.read_logits(0))
+            n_out,
+            branches,
+        };
+        Ok(self.run_rows(&[work], None)?.remove(0))
+    }
+}
+
+impl FrontStage for VkBackend {
+    fn forward(&mut self, work: &[Work<'_>], input: Option<&[f32]>) -> Result<Vec<f32>> {
+        if self.head.is_some() {
+            return Err(Error::InvalidInput("the last stage gives logits, not a residual".into()));
+        }
+        self.run(work, input)?;
+        let n: usize = work.iter().map(|w| w.tokens.len()).sum();
+        let started = std::time::Instant::now();
+        let hidden = self.scratch.hidden.read_f32(0, n * self.model.config.n_embd);
+        self.host_time[1] += started.elapsed();
+        Ok(hidden)
+    }
+
+    fn n_slots(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn n_past(&self, slot: usize) -> usize {
+        MultiBackend::n_past(self, slot)
+    }
+
+    fn truncate(&mut self, slot: usize, n: usize) {
+        self.truncate_slot(slot, n);
+    }
+
+    fn checkpoint(&mut self, slot: usize) {
+        self.checkpoint_slot(slot);
+    }
+
+    fn forget_branches(&mut self, slot: usize, branches: &[u32]) {
+        MultiBackend::forget_branches(self, slot, branches);
+    }
+}
+
+impl LastStage for VkBackend {
+    fn step_from(&mut self, work: &[Work<'_>], input: Option<&[f32]>) -> Result<Vec<Vec<Vec<f32>>>> {
+        self.run_rows(work, input)
+    }
+}
+
+impl Backend for VkBackend {
+    fn eval(&mut self, tokens: &[TokenId]) -> Result<Vec<f32>> {
+        Ok(self.run_one(tokens, 1, None)?.remove(0))
     }
 
     fn eval_each(&mut self, tokens: &[TokenId]) -> Result<Vec<Vec<f32>>> {
@@ -893,13 +1014,7 @@ impl Backend for VkBackend {
                 MAX_DRAFT + 1
             )));
         }
-        self.run(&[Work {
-            slot: 0,
-            tokens,
-            n_out: tokens.len(),
-            branches: None,
-        }])?;
-        Ok((0..tokens.len()).map(|row| self.read_logits(row)).collect())
+        self.run_one(tokens, tokens.len(), None)
     }
 
     fn max_branches(&self) -> usize {
@@ -909,13 +1024,7 @@ impl Backend for VkBackend {
 
     fn eval_branches(&mut self, base: usize, tokens: &[BranchToken], n_out: usize) -> Result<Vec<Vec<f32>>> {
         let ids: Vec<TokenId> = tokens.iter().map(|t| t.token).collect();
-        self.run(&[Work {
-            slot: 0,
-            tokens: &ids,
-            n_out,
-            branches: Some((base, tokens)),
-        }])?;
-        Ok((0..n_out).map(|row| self.read_logits(row)).collect())
+        self.run_one(&ids, n_out, Some((base, tokens)))
     }
 
     fn n_past(&self) -> usize {
@@ -1023,14 +1132,7 @@ impl MultiBackend for VkBackend {
     }
 
     fn step(&mut self, work: &[Work<'_>]) -> Result<Vec<Vec<Vec<f32>>>> {
-        self.run(work)?;
-        let mut row = 0;
-        let mut out = Vec::with_capacity(work.len());
-        for w in work {
-            out.push((row..row + w.n_out).map(|r| self.read_logits(r)).collect());
-            row += w.n_out;
-        }
-        Ok(out)
+        self.run_rows(work, None)
     }
 
     fn name(&self) -> &'static str {

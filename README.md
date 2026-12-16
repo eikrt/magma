@@ -17,6 +17,8 @@ line tool (`magma`) and an OpenAI-compatible server (`magma-server`).
   by side. Far fewer steps for long answers, but it changes the output.
 - Slots: the server generates several requests at once, evaluating a token of each in one
   step, for nearly the speed of one request each.
+- Remote workers: the layers of a model that is too big for one GPU are divided between the
+  GPUs of several machines.
 
 ## Supported models
 
@@ -49,6 +51,7 @@ magma run -m model.gguf -p "Once upon a time" -n 200
 | `top`      | Print the most likely next tokens after a prompt.                   |
 | `bench`    | Measure prompt and generation speed (`--profile` for time per kernel). |
 | `verify`   | Compare the Vulkan backend's logits with the CPU reference.         |
+| `rpc-server` | Lend this machine's GPU to magma on another machine (see [Remote workers](#remote-workers)). |
 
 Options of `run`, besides the sampling ones (`--temp`, `--top-k`, `--top-p`, `--min-p`,
 `--repeat-penalty`, `--seed`):
@@ -62,6 +65,8 @@ Options of `run`, besides the sampling ones (`--temp`, `--top-k`, `--top-p`, `--
 | `--parallel N`     | Planned parallel decoding with up to N parts (at most 16; 0 is off). |
 | `--stop STRING`    | Stop when this string is generated (repeatable).                  |
 | `--no-special`     | Treat special tokens written in the prompt as plain text.         |
+| `--rpc HOST[:PORT],...` | Workers that take the first layers (see [Remote workers](#remote-workers)). |
+| `--rpc-split N,...` | Layers per worker (default by video memory).                     |
 | `--config FILE`    | Configuration file.                                               |
 
 `magma <command> --help` lists the rest.
@@ -127,8 +132,45 @@ its prompt. A slot that reads a long prompt shares steps with the others too, in
 that fill the room they leave. `$MAGMA_BATCH_WAIT_MS` (default 3) is how long a step waits
 for the other busy slots' tokens.
 
-Other options: `--ctx` (per slot), `--backend`, `--model-id` (the name the API reports),
+Other options: `--ctx` (per slot), `--backend`, `--rpc` and `--rpc-split` (see below), `--model-id` (the name the API reports),
 `--config` and `--log-prompts` (print every rendered chat prompt to stderr).
+
+## Remote workers
+
+A model that does not fit this machine's video memory can use the GPUs of other machines. On
+each of them, start a worker:
+
+```sh
+magma rpc-server --host 192.168.1.20      # port 50052 unless --port says otherwise
+```
+
+and name them where the model file is:
+
+```sh
+magma-server -m model.gguf --rpc 192.168.1.20,192.168.1.21
+```
+
+`run`, `bench` and `verify` take the same option. The workers get the first layers, in the
+order they are named, and this machine keeps the last ones and the output. Layers are divided
+by video memory; `--rpc-split 20,12` sets the number for each worker instead, which is needed
+when other programs use much of that memory. All machines need the same build of magma.
+
+**There is no authentication or encryption.** Use this only in a network whose machines you
+trust, and do not expose the port to others.
+
+- **Weights** are sent by the machine with the model. A worker keeps them in
+  `~/.cache/magma/rpc` (`--cache` names another place), and the next start only compares
+  hashes. Nothing is ever removed from there; delete the directory to free the space.
+- **Speed.** The machines work in turn on each token, so this makes bigger models possible and
+  not a fitting one faster. Each step takes one exchange per worker: token ids one way and
+  4 bytes per embedding dimension and token back. Use a wired network. While a prompt is read,
+  the machines work at the same time, on consecutive parts of it (with one slot).
+  `magma bench --rpc ...` shows how much of a step goes to the workers, this machine and the
+  network.
+- **Results** are those of a single GPU; nothing is rounded on the way.
+- A worker serves one client at a time and keeps the layers loaded between connections. If
+  one is lost, the request under way fails, and the next one connects again and reads its
+  prompt from the start.
 
 ## Configuration
 
@@ -185,6 +227,7 @@ every phase, the steps by width, and why an answer was written without a plan.
 
 ```sh
 cargo test
+MAGMA_TEST_MODEL=model.gguf cargo test --test stages   # a divided model against a whole one
 magma verify -m model.gguf     # Vulkan against the CPU reference
 ```
 

@@ -263,6 +263,17 @@ impl Gguf {
             .ok_or_else(|| GgufError::MissingTensor(name.to_string()))
     }
 
+    /// Every file's bytes before its tensor data, and its length.
+    pub fn headers(&self) -> impl Iterator<Item = (&[u8], u64)> {
+        self.shards.iter().map(|s| (&s.mmap[..s.data_start.min(s.mmap.len())], s.mmap.len() as u64))
+    }
+
+    /// Where the data of a tensor is: the file, the offset in it, and the size.
+    pub fn data_range(&self, info: &TensorInfo) -> Result<(usize, u64, u64)> {
+        let size = self.tensor_data(info)?.len() as u64;
+        Ok((info.file, self.shards[info.file].data_start as u64 + info.offset, size))
+    }
+
     /// Raw bytes of a tensor, straight from the memory map.
     pub fn tensor_data(&self, info: &TensorInfo) -> Result<&[u8]> {
         let shard = &self.shards[info.file];
